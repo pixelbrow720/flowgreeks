@@ -31,6 +31,7 @@ import (
 	"flowgreeks/internal/feed"
 	"flowgreeks/internal/greeks"
 	"flowgreeks/internal/logger"
+	"flowgreeks/internal/narrative"
 
 	"github.com/nats-io/nats.go"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
@@ -152,6 +153,10 @@ func main() {
 		SessionEnd:   sessionEnd,
 	})
 	charmClock := dealer.NewCharmClockClassifier(sessionStart, sessionEnd)
+	narrators := map[feed.Symbol]*narrative.Engine{
+		feed.SymbolSPX: narrative.NewEngine(feed.SymbolSPX),
+		feed.SymbolNDX: narrative.NewEngine(feed.SymbolNDX),
+	}
 
 	// ─── Subscribe to all ticks ───
 	for _, sym := range []feed.Symbol{feed.SymbolSPX, feed.SymbolNDX} {
@@ -190,7 +195,7 @@ func main() {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		runAggregator(rootCtx, log, nc, pipelines, basis, dpiScorer, charmClock, sessionStart, sessionEnd)
+		runAggregator(rootCtx, log, nc, pipelines, basis, dpiScorer, charmClock, narrators, sessionStart, sessionEnd)
 	}()
 
 	// ─── Wait for signal ───
@@ -361,6 +366,7 @@ func runAggregator(ctx context.Context,
 	},
 	nc *nats.Conn, pipes map[feed.Symbol]*Pipeline, basis *dealer.BasisTracker,
 	dpiScorer *dealer.DPIScorer, charmClock *dealer.CharmClockClassifier,
+	narrators map[feed.Symbol]*narrative.Engine,
 	sessionStart, sessionEnd time.Time) {
 
 	ticker := time.NewTicker(aggregatorTick)
@@ -410,6 +416,24 @@ func runAggregator(ctx context.Context,
 
 				pinResult := dealer.EvaluatePin(rows, p.spot, pinFlowCopy, now,
 					sessionStart, sessionEnd, dealer.DefaultPinConfig())
+
+				// Narrative: feed condensed snapshot, fan resulting events
+				// to NATS for the dashboard "Live Dealer Narrative" panel.
+				if eng := narrators[sym]; eng != nil {
+					evs := eng.Step(narrative.Snapshot{
+						TsNs:         uint64(now.UnixNano()),
+						Spot:         p.spot,
+						NetGEX:       view.NetGEX,
+						ZeroGamma:    view.ZeroGamma,
+						Regime:       view.Regime,
+						DPI:          breakdown.Composite(),
+						CharmZone:    zone,
+						PinActive:    pinResult.Active,
+						PinTopStrike: pinResult.TopStrike,
+						PinTopProb:   pinResult.TopProbability,
+					})
+					publishNarrative(nc, log, sym, evs)
+				}
 
 				// Roll over IV cache snapshot for next bucket's ivChange.
 				p.ivMu.Lock()
@@ -628,6 +652,33 @@ func publishState(nc *nats.Conn,
 	}
 }
 
-// Compile-time silence: keep encoding/binary referenced for future binary
-// state encoding (M3+).
+// publishNarrative emits each narrative event onto narrative.<sym>.
+// One NATS message per event so the api fan-out can route them
+// straight to dashboard subscribers without re-batching.
+func publishNarrative(nc *nats.Conn,
+	log interface{ Warn(string, ...any) },
+	sym feed.Symbol, evs []narrative.Event) {
+	if len(evs) == 0 {
+		return
+	}
+	subj := bus.SubjectNarrative(sym)
+	type wireEvent struct {
+		TsNs uint64         `json:"ts_ns"`
+		Tag  string         `json:"tag"`
+		Text string         `json:"text"`
+		Refs map[string]any `json:"refs,omitempty"`
+	}
+	for _, e := range evs {
+		data, err := json.Marshal(wireEvent{
+			TsNs: e.TsNs, Tag: string(e.Tag), Text: e.Text, Refs: e.Refs,
+		})
+		if err != nil {
+			log.Warn("narrative marshal", "err", err, "tag", e.Tag)
+			continue
+		}
+		if err := nc.Publish(subj, data); err != nil {
+			log.Warn("narrative publish", "err", err, "subj", subj)
+		}
+	}
+}
 var _ = binary.LittleEndian
