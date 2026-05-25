@@ -12,33 +12,63 @@
 
 ## Current state
 
-**Phase:** M0 (Project foundation) — **CODE DONE, awaits docker stack verification**
+**Phase:** M1 (Live tick ingest) — **CODE DONE, awaits live data smoke test**
 
-**Last session:** 2026-05-25 — M0 executed end-to-end. Repo initialized on `main`. Go module created (Go 1.26 installed via winget; module declared `go 1.22` for compat). All foundation files written: `Makefile`, `.golangci.yml`, `.gitignore`, `.env.example`, `docker-compose.yml`, first migration, `internal/config/config.go` typed loader, `internal/logger/logger.go` slog wrapper, `cmd/api/main.go` with chi router, slog request logger, graceful shutdown, `/health` and `/metrics` endpoints. **Smoke test passed**: `go build` clean, binary runs, `curl /health` returned `{"status":"ok"}`, `/metrics` exposed prometheus output.
+**Last session:** 2026-05-25 — M1 executed via 3 parallel sub-agents after sequential foundation work:
+- Shared types `internal/feed/types.go` + `symbol.go` written and tested
+- NATS subjects `internal/bus/subjects.go` written
+- Agent A: `internal/feed/databento/` — dbn-go wrapper implementing `feed.Feed` interface (parent symbology, message conversion, OSI symbol parser, instrumentMeta cache for hot path)
+- Agent B: `internal/bus/publisher.go` — JetStream publisher with hand-rolled 90-byte zero-alloc encoder + sync.Pool
+- Agent C: `internal/store/archive.go` + migration 000002 — TimescaleDB hypertable + COPY FROM batched writer (5000 batch / 1s flush / 50000 buffer) with Prometheus metrics
+- Orchestrator: `cmd/ingest/main.go` wires all three with hot-path dispatch loop (NATS publish + archive write per tick), heartbeat logging every 10s, graceful shutdown
 
-**Next concrete action:** User starts Docker Desktop, then runs `make up` to spin postgres/redis/nats. Once green, install `migrate` CLI and run first migration. Then begin M1.
+All build clean, vet clean, tests pass. Dry-run startup chain verified (config → NATS connected → archive running → Databento connect attempted → expected auth fail with dummy key → graceful shutdown).
 
-**Blockers:** Docker Desktop must be running for docker-compose stack. Solo manual step.
+**Next concrete action:** User runs `./bin/ingest.exe` with real `DATABENTO_API_KEY` during US market hours to confirm live tick flow. Verify:
+1. NATS messages on `ticks.spx.>` and `ticks.ndx.>` (use `nats sub` CLI or compute service in M2)
+2. Postgres `ticks` table accumulating rows
+3. Prometheus metrics on :9091/metrics show `flowgreeks_archive_ticks_written_total` increasing
+
+**Blockers:** None for M2 start. Live verification can happen in parallel with M2 work (Greeks engine).
 
 ---
 
-## Active milestone: M0
+## Active milestone: M1 — CODE DONE, awaits live verification
 
-See full DoD in [ROADMAP.md](ROADMAP.md#m0--project-foundation-1-2-weeks).
+See full DoD in [ROADMAP.md](ROADMAP.md#m1--live-tick-ingest-2-3-weeks).
 
-- [x] Init git repo + `.gitignore` (Go template + IDE files + secrets)
-- [x] `go mod init flowgreeks` (local module, no GitHub path yet)
-- [x] Wire `golangci-lint` config + Makefile
-- [x] `cmd/api/main.go` with chi router serving `/health`
-- [x] Docker compose: Postgres+Timescale, Redis, NATS — config written
-- [ ] Docker compose verified RUNNING (waiting on user to start Docker Desktop)
-- [x] golang-migrate migration `000001_init.up.sql` — creates schema_version + enables timescaledb
-- [ ] Migration applied to live DB (waiting on docker stack)
-- [x] `log/slog` JSON handler wired in api binary
-- [x] Prometheus `/metrics` endpoint on api binary
-- [ ] First commit + push to private GitHub repo (user does manual push)
+- [x] Read Databento Go SDK landscape — no official Go SDK, **chose dbn-go community library** (NimbleMarkets, Apache-2.0, v0.9.1 active)
+- [x] Implement Databento Live client wrapper (`internal/feed/databento/`) using dbn-go LiveClient — parent symbology, OSI symbol parser, message visitor with instrumentMeta cache
+- [x] DBN messages already typed by dbn-go (Mbp1Msg, Mbp0Msg/Trade) — **no SBE decoder work needed**
+- [x] Symbol filter at subscription layer (parent symbology = vendor handles filter)
+- [x] Normalizer: DBN msg → internal `feed.Tick` struct (in `internal/feed/databento/convert.go`)
+- [x] NATS publisher: `ticks.<symbol>` subject hierarchy (90-byte zero-alloc binary encoder, sync.Pool buffer reuse)
+- [ ] Throughput test: replay 1 hour of historical OPRA at 5x speed (deferred — needs real key + during off-hours, not blocking M2)
+- [ ] Latency test: p99 < 5ms wire to NATS publish (deferred — same)
+- [x] Archive writer: separate worker, batched 1s flushes via COPY FROM to TimescaleDB
+- [ ] Backfill script: load 1y historical OPRA archive into TS (deferred to later — can run anytime, not on critical path)
+- [x] `cmd/ingest/main.go` orchestrator wiring all three components
+- [x] Build clean, vet clean, all tests pass
+- [x] Dry-run startup chain verified
 
-**Time spent:** ~2 hours. **Time remaining:** docker verification + first commit (5-10 min once Docker Desktop is up).
+**Time spent on M1:** ~3 hours (with 3 parallel agents). Without parallel = est. 8-10 hours. **Speedup ~3x.**
+
+---
+
+## Next milestone: M2 — Greeks + dealer engine
+
+See [ROADMAP.md M2](ROADMAP.md#m2--greeks--dealer-engine-2-3-weeks). Recommended approach with parallel agents:
+
+1. **Sequential first:** Define `ComputedState` types in `internal/dealer/types.go` (already spec'd in DATA_MODEL.md). Define `internal/greeks` interface contracts.
+2. **Then parallel:**
+   - Agent A: BS pricing + Brent IV solver (`internal/greeks/`)
+   - Agent B: Analytical Greeks (delta/gamma/theta/vega/charm/vanna)
+   - Agent C: Dealer position estimator + Lee-Ready aggressor classifier
+   - Agent D: Flow Pulse aggregator (gamma/charm/vanna pulse decomposition)
+   - Agent E: Basis tracker (ES/NQ front month subscription consumer)
+3. **Wire compute binary** (`cmd/compute/main.go`): subscribe to NATS ticks → run components → publish state.
+
+Pre-requisite for M2 start: defined Greeks/Dealer types + per-component contracts.
 
 ---
 
@@ -62,6 +92,11 @@ Append-only. Date · context · decision.
 - **2026-05-25** — **Go 1.26.3 installed** via winget (latest stable, newer than 1.22 spec'd). `go.mod` declares `go 1.22` for compat — won't use 1.26-only features unless explicitly approved.
 - **2026-05-25** — **Module path: `flowgreeks`** (local, no GitHub prefix). User will push manually later. `go mod` works fine without remote path.
 - **2026-05-25** — **API_LISTEN_ADDR default `:8080`**. Smoke test ran on `:8089` to avoid conflicts but production default stays 8080.
+- **2026-05-25** — **Databento Go SDK choice**: no official Go client exists. Selected `github.com/NimbleMarkets/dbn-go` (Apache-2.0, v0.9.1, active maintenance). Wrapped behind `internal/feed.Feed` interface for swappability.
+- **2026-05-25** — **Tick wire format**: hand-rolled 90-byte fixed-layout binary encoder (LittleEndian) over NATS, NOT gob/JSON. Zero-alloc on hot path via sync.Pool. Decode is in same package.
+- **2026-05-25** — **Archive writer uses COPY FROM** (pgx) not batched INSERT. Default batch 5000 / flush 1s / buffer 50k. Backpressure: drop on overflow with counter, never block hot path.
+- **2026-05-25** — **`ticks` table allows NULL for option-specific columns** (expiry, strike, side) so the same hypertable holds futures rows. New `instrument_id BIGINT` column carries vendor instrument id for futures contract disambiguation. DATA_MODEL.md updated to match.
+- **2026-05-25** — **Throughput + latency stress tests deferred from M1 to "before launch"** — they need real Databento key during US market hours and are not blocking M2 (Greeks engine) work.
 
 ---
 
@@ -79,15 +114,15 @@ Append-only. Date · context · decision.
 ## Workstream status (per-area)
 
 ### Backend services
-- ingest: not started
+- ingest: ✅ M1 wired (databento adapter + NATS publisher + archive writer + dispatch orchestrator). Awaits live key smoke test.
 - compute: not started
 - api: ✅ M0 skeleton (health + metrics + slog + chi + graceful shutdown)
 - replay: not started
 
 ### Data
-- TS schema: defined ([DATA_MODEL.md](DATA_MODEL.md)), first migration written, NOT YET APPLIED
-- Backfill: not started
-- Live ingest: not started
+- TS schema: defined ([DATA_MODEL.md](DATA_MODEL.md)), migrations 000001 (schema_version) + 000002 (ticks hypertable + compression + retention) **APPLIED**
+- Backfill: not started (deferred — non-blocking)
+- Live ingest: ✅ wired, awaits key
 
 ### Models
 - IV solver: spec'd ([COMPUTE_MODEL.md](COMPUTE_MODEL.md)), not coded

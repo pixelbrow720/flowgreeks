@@ -2,7 +2,7 @@ name: flowgreeks
 
 services:
   postgres:
-    image: timescale/timescaledb:latest-pg16
+    image: timescale/timescaledb:2.16.1-pg15
     container_name: fg-postgres
     restart: unless-stopped
     environment:

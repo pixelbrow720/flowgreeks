@@ -8,14 +8,20 @@
 ┌─────────────────────────────────────────────────────────────────────────────┐
 │                          DATA SOURCES (vendor)                              │
 │   OPRA Pillar (options ticks, all strikes)    CME Globex MDP 3.0 (futures) │
-└──────────────────┬──────────────────────────────────────┬───────────────────┘
-                   │ binary multicast / TCP replay         │ binary TCP/UDP
-                   ▼                                       ▼
+│              ↓ Databento Live API (DBN binary protocol)                     │
+└──────────────────┬──────────────────────────────────────────────────────────┘
+                   │ via dbn-go (NimbleMarkets, Apache-2.0, community Go SDK)
+                   │ — wraps Databento Live + DBN parsing. We use it through
+                   │   our internal/feed.Feed interface so it's swappable.
+                   ▼
 ┌─────────────────────────────────────────────────────────────────────────────┐
 │                       INGEST LAYER  (cmd/ingest)                            │
-│   - Decoders: OPRA Pillar SBE, MDP3 SBE                                     │
-│   - Symbol filter: SPX/SPXW/NDX/NDXP only (drop ~99% of OPRA traffic)       │
-│   - Normalizer: vendor messages → internal Tick/Quote/Trade structs         │
+│   - Databento Live client (dbn-go LiveClient wrapper)                       │
+│   - Subscribe: OPRA.PILLAR (SPX/SPXW/NDX/NDXP via parent symbology)         │
+│              + GLBX.MDP3 (ES/NQ front month for spot proxy + basis)         │
+│   - DBN messages already typed (Mbp1Msg, TradeMsg, etc.) — no SBE work      │
+│   - Normalizer: DBN msg → internal Tick struct                              │
+│   - Symbol filter at dbn-go subscription layer (no extra filter needed)     │
 │   - Publishes to NATS subjects: ticks.spx, ticks.ndx, quotes.spx, etc.      │
 └──────────────────┬──────────────────────────────────────┬───────────────────┘
                    │                                       │

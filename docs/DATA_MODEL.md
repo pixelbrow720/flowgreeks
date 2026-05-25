@@ -150,21 +150,23 @@ All timestamps stored as `TIMESTAMPTZ` (microsecond resolution sufficient).
 
 ```sql
 CREATE TABLE ticks (
-    ts            TIMESTAMPTZ NOT NULL,
-    recv_ts       TIMESTAMPTZ NOT NULL,
-    symbol        SMALLINT NOT NULL,           -- SPX=1, NDX=2
-    expiry        DATE NOT NULL,
-    strike        INTEGER NOT NULL,            -- strike * 1000
-    side          SMALLINT NOT NULL,           -- CALL=1, PUT=2
-    tick_type     SMALLINT NOT NULL,
-    price         DOUBLE PRECISION,
-    size          INTEGER,
-    bid           DOUBLE PRECISION,
-    ask           DOUBLE PRECISION,
-    bid_size      INTEGER,
-    ask_size      INTEGER,
-    aggressor     SMALLINT,
-    exchange      SMALLINT
+    ts             TIMESTAMPTZ NOT NULL,
+    recv_ts        TIMESTAMPTZ NOT NULL,
+    symbol         SMALLINT NOT NULL,           -- SPX=1, NDX=2
+    expiry         DATE,                        -- NULL for futures
+    strike         INTEGER,                     -- strike * 1000, NULL for futures
+    side           SMALLINT,                    -- CALL=1, PUT=2, NULL for futures
+    tick_type      SMALLINT NOT NULL,
+    price          DOUBLE PRECISION,
+    size           INTEGER,
+    bid            DOUBLE PRECISION,
+    ask            DOUBLE PRECISION,
+    bid_size       INTEGER,
+    ask_size       INTEGER,
+    open_interest  INTEGER,
+    aggressor      SMALLINT,
+    exchange       SMALLINT,
+    instrument_id  BIGINT                       -- raw vendor id, identifies futures contract
 );
 
 SELECT create_hypertable('ticks', 'ts', chunk_time_interval => INTERVAL '6 hours');
@@ -183,6 +185,11 @@ SELECT add_compression_policy('ticks', INTERVAL '2 days');
 -- drop chunks older than 1 year (or move to S3)
 SELECT add_retention_policy('ticks', INTERVAL '14 months');
 ```
+
+**Futures rows.** The same hypertable holds futures ticks (ES/NQ for spot
+proxy / basis). For those rows `expiry`, `strike`, and `side` are `NULL`, and
+`instrument_id` carries the vendor's raw contract id used to disambiguate
+the front/back month.
 
 ### `bars_1s` (continuous aggregate)
 
