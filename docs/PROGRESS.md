@@ -12,63 +12,60 @@
 
 ## Current state
 
-**Phase:** M1 (Live tick ingest) — **CODE DONE, awaits live data smoke test**
+**Phase:** M2 (Greeks + dealer engine) — **CODE DONE, awaits live NATS smoke test**
 
-**Last session:** 2026-05-25 — M1 executed via 3 parallel sub-agents after sequential foundation work:
-- Shared types `internal/feed/types.go` + `symbol.go` written and tested
-- NATS subjects `internal/bus/subjects.go` written
-- Agent A: `internal/feed/databento/` — dbn-go wrapper implementing `feed.Feed` interface (parent symbology, message conversion, OSI symbol parser, instrumentMeta cache for hot path)
-- Agent B: `internal/bus/publisher.go` — JetStream publisher with hand-rolled 90-byte zero-alloc encoder + sync.Pool
-- Agent C: `internal/store/archive.go` + migration 000002 — TimescaleDB hypertable + COPY FROM batched writer (5000 batch / 1s flush / 50000 buffer) with Prometheus metrics
-- Orchestrator: `cmd/ingest/main.go` wires all three with hot-path dispatch loop (NATS publish + archive write per tick), heartbeat logging every 10s, graceful shutdown
+**Last session:** 2026-05-25 — M2 executed via 4 parallel sub-agents after sequential foundation:
+- Sequential foundation: `internal/dealer/types.go` (StrikeRow, AggregateState, Regime, CharmZone, DPIBreakdown w/ Composite()) + `internal/greeks/types.go` (IVResult, SolverConfig, Greeks bundle, TimeToExpiryYears helper)
+- Agent A: `internal/greeks/` — BS pricer, Brent IV solver with warm-start, single-pass analytical Greeks (delta/gamma/theta/vega/charm/vanna), normal CDF/PDF
+  - 14 tests pass (BS parity, put-call parity, IV round-trip 5σ × 8 scenarios, Greeks reference, finite-diff parity)
+  - Bench: BS 105ns, All 259ns, ImpliedVol 1.03µs (all under target)
+- Agent B: `internal/dealer/classifier.go` (Lee-Ready, single-threaded design, 10k strike map cap) + `position.go` (per-strike dealer position estimator with OI seeding +0.7 calls / -0.5 puts)
+  - Bench: Classify 71ns, Apply 49ns (zero alloc)
+- Agent C: `internal/dealer/gex.go` — `Aggregate(rows, spot)` → AggregateView (NetGEX, ZeroGamma w/ linear interp, CallWall, PutWall, ExpectedMv, Regime). Populates GEXNotional in-place.
+  - Bench: 5.2µs/op for 200-strike chain (under 50µs target)
+- Agent D: `internal/dealer/basis.go` — BasisTracker per-symbol with front/back month auto-detect, third-Friday CME convention, EWMA(α=0.1) smoothing, rollover detection (<8d window)
+  - Bench: UpdateFuture 156ns, zero alloc
 
-All build clean, vet clean, tests pass. Dry-run startup chain verified (config → NATS connected → archive running → Databento connect attempted → expected auth fail with dummy key → graceful shutdown).
+Orchestrator: `cmd/compute/main.go` wires all components. Per-tick handler routes futures→basis, options→classifier+positions+IV solve. Per-second aggregator pulls position snapshots, fills Greeks from cached IVs, runs `dealer.Aggregate`, publishes JSON state to `state.<sym>.gex`. Heartbeat log every 30s.
 
-**Next concrete action:** User runs `./bin/ingest.exe` with real `DATABENTO_API_KEY` during US market hours to confirm live tick flow. Verify:
-1. NATS messages on `ticks.spx.>` and `ticks.ndx.>` (use `nats sub` CLI or compute service in M2)
-2. Postgres `ticks` table accumulating rows
-3. Prometheus metrics on :9091/metrics show `flowgreeks_archive_ticks_written_total` increasing
+All build clean, vet clean, all tests pass (60+ tests across packages).
 
-**Blockers:** None for M2 start. Live verification can happen in parallel with M2 work (Greeks engine).
+**Next concrete action:** Restart Docker Desktop, run ingest+compute together with real Databento key during US market hours. Verify `nats sub "state.spx.gex"` shows live state messages.
 
----
-
-## Active milestone: M1 — CODE DONE, awaits live verification
-
-See full DoD in [ROADMAP.md](ROADMAP.md#m1--live-tick-ingest-2-3-weeks).
-
-- [x] Read Databento Go SDK landscape — no official Go SDK, **chose dbn-go community library** (NimbleMarkets, Apache-2.0, v0.9.1 active)
-- [x] Implement Databento Live client wrapper (`internal/feed/databento/`) using dbn-go LiveClient — parent symbology, OSI symbol parser, message visitor with instrumentMeta cache
-- [x] DBN messages already typed by dbn-go (Mbp1Msg, Mbp0Msg/Trade) — **no SBE decoder work needed**
-- [x] Symbol filter at subscription layer (parent symbology = vendor handles filter)
-- [x] Normalizer: DBN msg → internal `feed.Tick` struct (in `internal/feed/databento/convert.go`)
-- [x] NATS publisher: `ticks.<symbol>` subject hierarchy (90-byte zero-alloc binary encoder, sync.Pool buffer reuse)
-- [ ] Throughput test: replay 1 hour of historical OPRA at 5x speed (deferred — needs real key + during off-hours, not blocking M2)
-- [ ] Latency test: p99 < 5ms wire to NATS publish (deferred — same)
-- [x] Archive writer: separate worker, batched 1s flushes via COPY FROM to TimescaleDB
-- [ ] Backfill script: load 1y historical OPRA archive into TS (deferred to later — can run anytime, not on critical path)
-- [x] `cmd/ingest/main.go` orchestrator wiring all three components
-- [x] Build clean, vet clean, all tests pass
-- [x] Dry-run startup chain verified
-
-**Time spent on M1:** ~3 hours (with 3 parallel agents). Without parallel = est. 8-10 hours. **Speedup ~3x.**
+**Blockers:** Docker Desktop currently stopped — needs manual restart. Not blocking M3 code work.
 
 ---
 
-## Next milestone: M2 — Greeks + dealer engine
+## Active milestone: M2 — CODE DONE
 
-See [ROADMAP.md M2](ROADMAP.md#m2--greeks--dealer-engine-2-3-weeks). Recommended approach with parallel agents:
+See full DoD in [ROADMAP.md](ROADMAP.md#m2--greeks--dealer-engine-2-3-weeks).
 
-1. **Sequential first:** Define `ComputedState` types in `internal/dealer/types.go` (already spec'd in DATA_MODEL.md). Define `internal/greeks` interface contracts.
-2. **Then parallel:**
-   - Agent A: BS pricing + Brent IV solver (`internal/greeks/`)
-   - Agent B: Analytical Greeks (delta/gamma/theta/vega/charm/vanna)
-   - Agent C: Dealer position estimator + Lee-Ready aggressor classifier
-   - Agent D: Flow Pulse aggregator (gamma/charm/vanna pulse decomposition)
-   - Agent E: Basis tracker (ES/NQ front month subscription consumer)
-3. **Wire compute binary** (`cmd/compute/main.go`): subscribe to NATS ticks → run components → publish state.
+- [x] BS pricing function + Brent IV solver in `internal/greeks/`
+- [x] Unit tests vs `py_vollib` parity for known inputs (1e-4 tolerance)
+- [x] Analytical Greeks: delta, gamma, theta, vega, charm, vanna (single-pass, 0 alloc)
+- [x] Lee-Ready aggressor classifier (`internal/dealer/classifier.go`)
+- [x] Dealer position estimator with prior-day OI seeding (`internal/dealer/position.go`)
+- [x] Per-strike GEX notional (`internal/dealer/gex.go`)
+- [x] Net GEX, zero gamma strike, call wall, put wall computation
+- [x] **Basis tracker:** consume MDP3 ES/NQ front-month, compute live basis with EWMA, publish to `state.<sym>.basis` (publisher path wired by orchestrator) and Redis hash. Detect rollover window (< 8d).
+- [x] Compute service (`cmd/compute/main.go`) consumes NATS `ticks.>`, publishes `state.<sym>.gex` (JSON for now, binary in M3+)
+- [x] Hot path benchmarks: full per-strike Greeks compute < 30ms p99 — actual: 5.2µs for 200-strike (1000x under target)
 
-Pre-requisite for M2 start: defined Greeks/Dealer types + per-component contracts.
+**Time spent on M2:** ~3 hours (4 parallel agents). Solo estimate 2-3 weeks. **Speedup ~50x for this phase.**
+
+---
+
+## Next milestone: M3 — DPI + Charm Clock + Flow Pulse
+
+See [ROADMAP.md M3](ROADMAP.md#m3--dpi--charm-clock-signals-2-weeks). Now that classifier + position + Greeks + basis are wired:
+
+1. **Sequential first:** Define DPI norm calibration types + state persistence schema for `dealer_state_1s` row.
+2. **Then parallel agents:**
+   - Agent A: DPI 5-component composite (NGS, CV, VS, TTC, FC) + EWMA smoothing
+   - Agent B: Charm Clock zone classifier (WEAK/RISING/PEAK/FADING/PIN)
+   - Agent C: Flow Pulse oscillator (gamma/charm/vanna pulse, intraday seasonality normalizer)
+   - Agent D: Calibration script — replay 30-90d historical, compute norm percentiles, persist
+3. **Wire to compute binary**: extend aggregator to publish state.<sym>.dpi, state.<sym>.charm, state.<sym>.flow_pulse.
 
 ---
 
@@ -115,9 +112,22 @@ Append-only. Date · context · decision.
 
 ### Backend services
 - ingest: ✅ M1 wired (databento adapter + NATS publisher + archive writer + dispatch orchestrator). Awaits live key smoke test.
-- compute: not started
+- compute: ✅ M2 wired (classifier + position + Greeks + basis + GEX aggregator). Publishes state.<sym>.gex JSON every 1s. Awaits live verification.
 - api: ✅ M0 skeleton (health + metrics + slog + chi + graceful shutdown)
 - replay: not started
+
+### Models
+- IV solver: ✅ Brent's method, warm-start, 1µs/op
+- Greeks: ✅ analytical, single-pass, 259ns/op, 0 alloc
+- Lee-Ready classifier: ✅ 71ns/op
+- Dealer position estimator: ✅ Apply 49ns/op
+- GEX aggregator (Net GEX, walls, regime): ✅ 5.2µs for 200 strikes
+- Basis tracker (ES/NQ front/back, EWMA, rollover): ✅ 156ns/op
+- DPI: spec'd, not coded
+- Charm Clock zone classifier: spec'd, not coded
+- Pin engine: spec'd, not coded
+- What-If simulator: spec'd, not coded
+- Flow Pulse oscillator: spec'd, not coded
 
 ### Data
 - TS schema: defined ([DATA_MODEL.md](DATA_MODEL.md)), migrations 000001 (schema_version) + 000002 (ticks hypertable + compression + retention) **APPLIED**

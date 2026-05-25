@@ -1,0 +1,383 @@
+// Package main runs the FlowGreeks compute binary.
+//
+// Responsibilities:
+//   - Subscribe to NATS `ticks.<symbol>.>` for live tick stream
+//   - Per-symbol pipeline: Lee-Ready classifier → dealer position update;
+//     for futures, basis tracker.
+//   - Every 1s aggregator tick: snapshot position, compute Greeks per
+//     active strike, run dealer.Aggregate to get NetGEX/walls/regime,
+//     publish state to NATS state.<symbol>.gex.
+//
+// M2 scope: classifier + position tracker + Greeks engine + basis +
+// aggregator wiring. Full DPI / charm zone / Flow Pulse oscillator come
+// in M3. This binary already publishes the inputs they'll consume.
+package main
+
+import (
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"os"
+	"os/signal"
+	"sync"
+	"syscall"
+	"time"
+
+	"flowgreeks/internal/bus"
+	"flowgreeks/internal/config"
+	"flowgreeks/internal/dealer"
+	"flowgreeks/internal/feed"
+	"flowgreeks/internal/greeks"
+	"flowgreeks/internal/logger"
+
+	"github.com/nats-io/nats.go"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
+)
+
+const (
+	serviceName    = "compute"
+	metricsAddr    = ":9092"
+	aggregatorTick = 1 * time.Second
+
+	// Risk / yield placeholders. Refresh daily from a config service in M4+.
+	defaultRate  = 0.045
+	defaultYield = 0.013
+)
+
+// Pipeline holds per-symbol mutable state.
+type Pipeline struct {
+	symbol     feed.Symbol
+	classifier *dealer.Classifier
+	positions  *dealer.PositionTracker
+
+	// per-strike IV cache for solver warm-start
+	ivMu  sync.RWMutex
+	ivCache map[ivKey]float64
+
+	// per-strike Greeks (rebuilt on each aggregate tick)
+	// last spot estimate (from futures basis when available)
+	spot float64
+}
+
+type ivKey struct {
+	expiry uint32
+	strike uint32
+	side   feed.Side
+}
+
+func newPipeline(sym feed.Symbol) *Pipeline {
+	return &Pipeline{
+		symbol:     sym,
+		classifier: dealer.NewClassifier(),
+		positions:  dealer.NewPositionTracker(),
+		ivCache:    make(map[ivKey]float64),
+	}
+}
+
+func main() {
+	cfg, err := config.Load()
+	if err != nil {
+		_, _ = os.Stderr.WriteString("config load failed: " + err.Error() + "\n")
+		os.Exit(1)
+	}
+
+	log := logger.New(cfg.Log.Format, cfg.Log.Level).With(
+		"service", serviceName,
+		"env", cfg.AppEnv,
+	)
+
+	rootCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// ─── NATS connection (subscribe + publish on same conn) ───
+	nc, err := nats.Connect(cfg.NATS.URL,
+		nats.Name("flowgreeks-compute"),
+		nats.MaxReconnects(-1),
+		nats.ReconnectWait(time.Second),
+	)
+	if err != nil {
+		log.Error("nats connect failed", "err", err)
+		os.Exit(1)
+	}
+	defer nc.Close()
+	log.Info("nats connected", "url", cfg.NATS.URL)
+
+	// Per-symbol pipelines.
+	pipelines := map[feed.Symbol]*Pipeline{
+		feed.SymbolSPX: newPipeline(feed.SymbolSPX),
+		feed.SymbolNDX: newPipeline(feed.SymbolNDX),
+	}
+	basis := dealer.NewBasisTracker(dealer.DefaultBasisAlpha)
+
+	// ─── Subscribe to all ticks ───
+	for _, sym := range []feed.Symbol{feed.SymbolSPX, feed.SymbolNDX} {
+		s := sym
+		subj := bus.SubjectTicks(s)
+		_, err := nc.Subscribe(subj, func(m *nats.Msg) {
+			t, err := bus.Decode(m.Data)
+			if err != nil {
+				log.Warn("decode tick", "err", err, "subj", m.Subject)
+				return
+			}
+			handleTick(pipelines[s], basis, t, log)
+		})
+		if err != nil {
+			log.Error("nats subscribe", "subj", subj, "err", err)
+			os.Exit(1)
+		}
+		log.Info("subscribed", "subject", subj)
+	}
+
+	// ─── Metrics endpoint ───
+	metricsSrv := &http.Server{
+		Addr:              metricsAddr,
+		Handler:           promhttp.Handler(),
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+	go func() {
+		log.Info("metrics listening", "addr", metricsAddr)
+		if err := metricsSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Error("metrics server crashed", "err", err)
+		}
+	}()
+
+	// ─── Aggregator loop ───
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		runAggregator(rootCtx, log, nc, pipelines, basis)
+	}()
+
+	// ─── Wait for signal ───
+	stop := make(chan os.Signal, 1)
+	signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
+	sig := <-stop
+	log.Info("shutdown signal received", "signal", sig.String())
+
+	cancel()
+	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer shutdownCancel()
+	_ = metricsSrv.Shutdown(shutdownCtx)
+
+	wg.Wait()
+	log.Info("compute stopped")
+}
+
+// handleTick is invoked per incoming Tick. Hot path — keep allocations
+// minimal.
+func handleTick(p *Pipeline, basis *dealer.BasisTracker, t feed.Tick,
+	log interface{ Warn(string, ...any) }) {
+
+	// Futures path: feed basis tracker only.
+	if t.IsFuture() {
+		basis.UpdateFuture(t)
+		return
+	}
+
+	if !t.IsOption() {
+		return
+	}
+
+	switch t.TickType {
+	case feed.TickTypeOI:
+		p.positions.SeedFromOI(t)
+
+	case feed.TickTypeQuote:
+		// Solve IV opportunistically. Warm-start from cache if present.
+		mid := (t.Bid + t.Ask) * 0.5
+		if mid <= 0 {
+			return
+		}
+		years := greeks.TimeToExpiryYears(t.TsEvent, t.Expiry)
+		if years <= 0 {
+			return
+		}
+		spot := pipelineSpot(p)
+		strike := feed.DecodeStrike(t.Strike)
+
+		cfg := greeks.DefaultSolverConfig
+		k := ivKey{expiry: t.Expiry, strike: t.Strike, side: t.Side}
+		p.ivMu.RLock()
+		if last, ok := p.ivCache[k]; ok && last > 0 {
+			cfg.InitGuess = last
+		}
+		p.ivMu.RUnlock()
+
+		res := greeks.ImpliedVol(mid, spot, strike, years, defaultRate, defaultYield, t.Side, cfg)
+		if res.Converged {
+			p.ivMu.Lock()
+			p.ivCache[k] = res.IV
+			p.ivMu.Unlock()
+		}
+
+	case feed.TickTypeTrade:
+		// Set aggressor via Lee-Ready, then update dealer position.
+		t.Aggressor = p.classifier.Classify(t)
+		p.positions.Apply(t)
+	}
+}
+
+// pipelineSpot returns a spot estimate. SPX → derived from ES front-mid
+// minus basis. NDX → NQ front-mid minus basis. M3 will replace this with
+// a proper IV-implied spot or index-direct feed if available.
+func pipelineSpot(p *Pipeline) float64 {
+	if p.spot > 0 {
+		return p.spot
+	}
+	// Conservative fallback. Will be overwritten by aggregator pulling
+	// fresh basis snapshot every tick.
+	switch p.symbol {
+	case feed.SymbolSPX:
+		return 5800
+	case feed.SymbolNDX:
+		return 20000
+	}
+	return 0
+}
+
+// runAggregator runs the per-symbol per-second aggregation loop. Pulls
+// position snapshots, computes Greeks per strike using cached IVs, runs
+// dealer.Aggregate, publishes state.
+func runAggregator(ctx context.Context,
+	log interface {
+		Info(string, ...any)
+		Warn(string, ...any)
+	},
+	nc *nats.Conn, pipes map[feed.Symbol]*Pipeline, basis *dealer.BasisTracker) {
+
+	ticker := time.NewTicker(aggregatorTick)
+	defer ticker.Stop()
+
+	var iter uint64
+	for {
+		select {
+		case <-ctx.Done():
+			log.Info("aggregator stopping", "iterations", iter)
+			return
+		case <-ticker.C:
+			iter++
+			for sym, p := range pipes {
+				snap := basis.Snapshot(sym)
+				if snap.Spot > 0 {
+					p.spot = snap.Spot
+				} else if snap.FutFrontMid > 0 && snap.BasisSmooth != 0 {
+					p.spot = snap.FutFrontMid - snap.BasisSmooth
+				}
+				rows := p.positions.Snapshot(sym)
+				if len(rows) == 0 {
+					continue
+				}
+				fillGreeks(p, rows)
+				view := dealer.Aggregate(rows, p.spot)
+				publishState(nc, log, sym, p.spot, snap, view, rows)
+			}
+			if iter%30 == 0 {
+				log.Info("aggregator heartbeat",
+					"iterations", iter,
+					"spx_strikes", len(pipes[feed.SymbolSPX].ivCache),
+					"ndx_strikes", len(pipes[feed.SymbolNDX].ivCache))
+			}
+		}
+	}
+}
+
+// fillGreeks populates Greeks fields on each row using cached IVs.
+func fillGreeks(p *Pipeline, rows []dealer.StrikeRow) {
+	now := uint64(time.Now().UnixNano())
+	for i := range rows {
+		r := &rows[i]
+		k := ivKey{expiry: r.Expiry, strike: r.Strike, side: r.Side}
+		p.ivMu.RLock()
+		iv := p.ivCache[k]
+		p.ivMu.RUnlock()
+		if iv <= 0 {
+			continue
+		}
+		years := greeks.TimeToExpiryYears(now, r.Expiry)
+		if years <= 0 {
+			continue
+		}
+		strike := feed.DecodeStrike(r.Strike)
+		g := greeks.All(p.spot, strike, years, defaultRate, defaultYield, iv, r.Side)
+		r.IV = iv
+		r.Delta = g.Delta
+		r.Gamma = g.Gamma
+		r.Theta = g.Theta
+		r.Vega = g.Vega
+		r.Charm = g.Charm
+		r.Vanna = g.Vanna
+	}
+}
+
+// publishState fans out the computed state. For M2 we publish JSON for
+// observability (downstream consumers don't exist yet). M3 will replace
+// with a binary protocol if hot-path bandwidth becomes an issue.
+func publishState(nc *nats.Conn,
+	log interface{ Warn(string, ...any) },
+	sym feed.Symbol, spot float64,
+	bs dealer.BasisSnapshot,
+	view dealer.AggregateView,
+	rows []dealer.StrikeRow) {
+
+	type strikeOut struct {
+		Expiry      uint32  `json:"expiry"`
+		Strike      uint32  `json:"strike"`
+		Side        uint8   `json:"side"`
+		DealerPos   int64   `json:"dealer_pos"`
+		IV          float64 `json:"iv"`
+		Gamma       float64 `json:"gamma"`
+		Charm       float64 `json:"charm"`
+		Vanna       float64 `json:"vanna"`
+		GEXNotional float64 `json:"gex_notional"`
+	}
+	out := struct {
+		TsNs        uint64      `json:"ts_ns"`
+		Symbol      uint8       `json:"symbol"`
+		Spot        float64     `json:"spot"`
+		BasisSmooth float64     `json:"basis_smooth"`
+		FutFrontSym string      `json:"fut_front_sym"`
+		NetGEX      float64     `json:"net_gex"`
+		ZeroGamma   float64     `json:"zero_gamma"`
+		CallWall    float64     `json:"call_wall"`
+		PutWall     float64     `json:"put_wall"`
+		ExpectedMv  float64     `json:"expected_mv"`
+		Regime      uint8       `json:"regime"`
+		Strikes     []strikeOut `json:"strikes"`
+	}{
+		TsNs:        uint64(time.Now().UnixNano()),
+		Symbol:      uint8(sym),
+		Spot:        spot,
+		BasisSmooth: bs.BasisSmooth,
+		FutFrontSym: bs.FutFrontSym,
+		NetGEX:      view.NetGEX,
+		ZeroGamma:   view.ZeroGamma,
+		CallWall:    view.CallWall,
+		PutWall:     view.PutWall,
+		ExpectedMv:  view.ExpectedMv,
+		Regime:      uint8(view.Regime),
+		Strikes:     make([]strikeOut, 0, len(rows)),
+	}
+	for _, r := range rows {
+		out.Strikes = append(out.Strikes, strikeOut{
+			Expiry: r.Expiry, Strike: r.Strike, Side: uint8(r.Side),
+			DealerPos: r.DealerPos, IV: r.IV, Gamma: r.Gamma,
+			Charm: r.Charm, Vanna: r.Vanna, GEXNotional: r.GEXNotional,
+		})
+	}
+	data, err := json.Marshal(out)
+	if err != nil {
+		log.Warn("state marshal", "err", err)
+		return
+	}
+	subj := bus.SubjectState(sym, bus.StateKindGEX)
+	if err := nc.Publish(subj, data); err != nil {
+		log.Warn("state publish", "err", err, "subj", subj)
+	}
+}
+
+// Compile-time silence: keep encoding/binary referenced for future binary
+// state encoding (M3+).
+var _ = binary.LittleEndian
