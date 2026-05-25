@@ -99,12 +99,14 @@ func main() {
 	}
 
 	subs := []feed.Subscription{
-		{Dataset: feed.DatasetOPRAPillar, Schema: feed.SchemaMBP1, Symbol: feed.SymbolSPX},
+		// OPRA.PILLAR uses CONSOLIDATED schemas (cmbp-1, not mbp-1)
+		{Dataset: feed.DatasetOPRAPillar, Schema: feed.SchemaCMBP1, Symbol: feed.SymbolSPX},
 		{Dataset: feed.DatasetOPRAPillar, Schema: feed.SchemaTrades, Symbol: feed.SymbolSPX},
-		{Dataset: feed.DatasetOPRAPillar, Schema: feed.SchemaMBP1, Symbol: feed.SymbolNDX},
+		{Dataset: feed.DatasetOPRAPillar, Schema: feed.SchemaCMBP1, Symbol: feed.SymbolNDX},
 		{Dataset: feed.DatasetOPRAPillar, Schema: feed.SchemaTrades, Symbol: feed.SymbolNDX},
-		{Dataset: feed.DatasetCMEGlobex, Schema: feed.SchemaMBP1, Symbol: feed.SymbolSPX}, // ES front
-		{Dataset: feed.DatasetCMEGlobex, Schema: feed.SchemaMBP1, Symbol: feed.SymbolNDX}, // NQ front
+		// GLBX.MDP3 single-venue schemas for ES/NQ futures (basis tracking)
+		{Dataset: feed.DatasetCMEGlobex, Schema: feed.SchemaMBP1, Symbol: feed.SymbolSPX},
+		{Dataset: feed.DatasetCMEGlobex, Schema: feed.SchemaMBP1, Symbol: feed.SymbolNDX},
 	}
 	if err := client.Subscribe(rootCtx, subs); err != nil {
 		log.Error("databento subscribe failed", "err", err)

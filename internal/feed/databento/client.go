@@ -316,9 +316,12 @@ type visitor struct {
 }
 
 func (v *visitor) OnSymbolMappingMsg(r *dbn.SymbolMappingMsg) error {
-	if m, ok := resolveSymbol(r.StypeOutSymbol); ok {
+	raw := r.StypeOutSymbol
+	if m, ok := resolveSymbol(raw); ok {
 		v.meta[r.Header.InstrumentID] = m
+		return nil
 	}
+	v.client.pushErr(fmt.Errorf("unresolved symbol mapping: %q (instrument_id=%d)", raw, r.Header.InstrumentID))
 	return nil
 }
 
@@ -329,6 +332,17 @@ func (v *visitor) OnMbp1(r *dbn.Mbp1Msg) error {
 	}
 	var t feed.Tick
 	convertMbp1(&t, r, meta, uint64(time.Now().UnixNano()))
+	v.client.pushTick(t)
+	return nil
+}
+
+func (v *visitor) OnCmbp1(r *dbn.Cmbp1Msg) error {
+	meta, ok := v.meta[r.Header.InstrumentID]
+	if !ok {
+		return nil
+	}
+	var t feed.Tick
+	convertCmbp1(&t, r, meta, uint64(time.Now().UnixNano()))
 	v.client.pushTick(t)
 	return nil
 }

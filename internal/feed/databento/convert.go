@@ -135,6 +135,29 @@ func convertMbp1(out *feed.Tick, msg *dbn.Mbp1Msg, meta instrumentMeta, tsRecv u
 	}
 }
 
+// convertCmbp1 normalizes a Cmbp1Msg (consolidated top-of-book quote across
+// venues — used by OPRA.PILLAR) into a feed.Tick. Same shape as Mbp1 but
+// the level type is ConsolidatedBidAskPair.
+func convertCmbp1(out *feed.Tick, msg *dbn.Cmbp1Msg, meta instrumentMeta, tsRecv uint64) {
+	*out = feed.Tick{
+		TsEvent:      msg.Header.TsEvent,
+		TsRecv:       tsRecv,
+		Symbol:       meta.Symbol,
+		AssetClass:   meta.AssetClass,
+		TickType:     feed.TickTypeQuote,
+		Expiry:       meta.Expiry,
+		Strike:       meta.Strike,
+		Side:         meta.Side,
+		FuturesContract: meta.Future,
+		Bid:          dbn.Fixed9ToFloat64(msg.Level.BidPx),
+		Ask:          dbn.Fixed9ToFloat64(msg.Level.AskPx),
+		BidSize:      msg.Level.BidSz,
+		AskSize:      msg.Level.AskSz,
+		Exchange:     uint8(msg.Header.PublisherID),
+		InstrumentID: uint64(msg.Header.InstrumentID),
+	}
+}
+
 // convertTrade normalizes an Mbp0Msg (trade print) into a feed.Tick. Aggressor
 // is left Unknown — Lee-Ready classification is a downstream concern.
 func convertTrade(out *feed.Tick, msg *dbn.Mbp0Msg, meta instrumentMeta, tsRecv uint64) {

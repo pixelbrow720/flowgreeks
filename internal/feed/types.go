@@ -192,10 +192,11 @@ const (
 type Schema string
 
 const (
-	SchemaMBP1   Schema = "mbp-1"   // top-of-book (quotes)
+	SchemaMBP1   Schema = "mbp-1"   // top-of-book single venue (GLBX.MDP3)
+	SchemaCMBP1  Schema = "cmbp-1"  // consolidated MBP-1 across exchanges (OPRA.PILLAR)
 	SchemaTrades Schema = "trades"  // trade prints only
-	SchemaTBBO   Schema = "tbbo"    // trade + BBO at trade time
-	SchemaCMBP1  Schema = "cmbp-1"  // consolidated MBP-1 (across exchanges)
+	SchemaTBBO   Schema = "tbbo"    // trade + BBO at trade time (GLBX)
+	SchemaTCBBO  Schema = "tcbbo"   // trade + consolidated BBO (OPRA)
 )
 
 // ─── Helpers ──────────────────────────────────────────────────────────────

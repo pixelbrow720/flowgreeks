@@ -12,27 +12,17 @@
 
 ## Current state
 
-**Phase:** M2 (Greeks + dealer engine) — **CODE DONE, awaits live NATS smoke test**
+**Phase:** M2 (Greeks + dealer engine) — **CODE DONE, LIVE PARTIAL VERIFIED**
 
-**Last session:** 2026-05-25 — M2 executed via 4 parallel sub-agents after sequential foundation:
-- Sequential foundation: `internal/dealer/types.go` (StrikeRow, AggregateState, Regime, CharmZone, DPIBreakdown w/ Composite()) + `internal/greeks/types.go` (IVResult, SolverConfig, Greeks bundle, TimeToExpiryYears helper)
-- Agent A: `internal/greeks/` — BS pricer, Brent IV solver with warm-start, single-pass analytical Greeks (delta/gamma/theta/vega/charm/vanna), normal CDF/PDF
-  - 14 tests pass (BS parity, put-call parity, IV round-trip 5σ × 8 scenarios, Greeks reference, finite-diff parity)
-  - Bench: BS 105ns, All 259ns, ImpliedVol 1.03µs (all under target)
-- Agent B: `internal/dealer/classifier.go` (Lee-Ready, single-threaded design, 10k strike map cap) + `position.go` (per-strike dealer position estimator with OI seeding +0.7 calls / -0.5 puts)
-  - Bench: Classify 71ns, Apply 49ns (zero alloc)
-- Agent C: `internal/dealer/gex.go` — `Aggregate(rows, spot)` → AggregateView (NetGEX, ZeroGamma w/ linear interp, CallWall, PutWall, ExpectedMv, Regime). Populates GEXNotional in-place.
-  - Bench: 5.2µs/op for 200-strike chain (under 50µs target)
-- Agent D: `internal/dealer/basis.go` — BasisTracker per-symbol with front/back month auto-detect, third-Friday CME convention, EWMA(α=0.1) smoothing, rollover detection (<8d window)
-  - Bench: UpdateFuture 156ns, zero alloc
+**Last session:** 2026-05-25 — Live smoke test executed during US market hours.
+- GLBX.MDP3 path verified end-to-end: 25k+ NATS msgs, 14k+ Postgres rows, 9 unique futures contracts (ES/NQ front-month + adjacent).
+- Compute service ran for 30+ aggregator iterations (1 per second), per-symbol pipelines wired correctly, subscribed to `ticks.spx.>` + `ticks.ndx.>` successfully.
+- OPRA.PILLAR delivered ZERO options data despite TCP connect + Subscribe accepted. Diagnosis: account has historical OPRA but not live OPRA entitlement. Verified via Databento REST: SPX.OPT parent symbology resolves fine on historical, list_publishers shows OPRA but live gateway delivers nothing.
+- Bug found and fixed live: OPRA schema name is `cmbp-1` (consolidated), our adapter was using `mbp-1`. Added `SchemaCMBP1`, `Cmbp1Msg` visitor, `convertCmbp1` converter. Reflected in code.
 
-Orchestrator: `cmd/compute/main.go` wires all components. Per-tick handler routes futures→basis, options→classifier+positions+IV solve. Per-second aggregator pulls position snapshots, fills Greeks from cached IVs, runs `dealer.Aggregate`, publishes JSON state to `state.<sym>.gex`. Heartbeat log every 30s.
+**Next concrete action:** Add live OPRA entitlement on Databento dashboard. Once active, ingest will deliver SPX/NDX options ticks; compute will populate strike matrices and start publishing real DPI/GEX state.
 
-All build clean, vet clean, all tests pass (60+ tests across packages).
-
-**Next concrete action:** Restart Docker Desktop, run ingest+compute together with real Databento key during US market hours. Verify `nats sub "state.spx.gex"` shows live state messages.
-
-**Blockers:** Docker Desktop currently stopped — needs manual restart. Not blocking M3 code work.
+**Blockers:** Live OPRA entitlement (vendor-side, not code). Not blocking M3 code work — DPI/Charm/Pulse can be implemented and unit-tested with synthetic data.
 
 ---
 
@@ -94,6 +84,8 @@ Append-only. Date · context · decision.
 - **2026-05-25** — **Archive writer uses COPY FROM** (pgx) not batched INSERT. Default batch 5000 / flush 1s / buffer 50k. Backpressure: drop on overflow with counter, never block hot path.
 - **2026-05-25** — **`ticks` table allows NULL for option-specific columns** (expiry, strike, side) so the same hypertable holds futures rows. New `instrument_id BIGINT` column carries vendor instrument id for futures contract disambiguation. DATA_MODEL.md updated to match.
 - **2026-05-25** — **Throughput + latency stress tests deferred from M1 to "before launch"** — they need real Databento key during US market hours and are not blocking M2 (Greeks engine) work.
+- **2026-05-25** — **Live smoke test partial success.** GLBX.MDP3 (ES/NQ futures) live tick flow CONFIRMED end-to-end: dbn-go → ingest → NATS (TICKS stream 25k+ msgs) → archive writer → Postgres ticks table (14k+ rows). Compute service connected, subscribed, aggregator looping 30+ iterations. **OPRA.PILLAR delivered 0 options ticks** despite TCP connect + Subscribe success — root cause is **account live-entitlement gap**, NOT a code bug (historical OPRA works via REST). Live OPRA likely needs separate subscription on Databento dashboard.
+- **2026-05-25** — **OPRA schema is `cmbp-1` not `mbp-1`** (consolidated MBP-1 across venues). Discovered during live smoke when Databento gateway reset connection on `mbp-1` subscribe. Added `feed.SchemaCMBP1`, `OnCmbp1` visitor method, `convertCmbp1` normalizer. Subscribe path now uses cmbp-1 for OPRA.PILLAR, mbp-1 for GLBX.MDP3.
 
 ---
 
