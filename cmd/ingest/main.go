@@ -87,6 +87,7 @@ func main() {
 	client, err := databento.New(databento.Config{
 		APIKey:     cfg.Databento.APIKey,
 		BufferSize: 8192,
+		Diagnostic: os.Getenv("FG_DIAG") != "",
 	})
 	if err != nil {
 		log.Error("databento client init failed", "err", err)

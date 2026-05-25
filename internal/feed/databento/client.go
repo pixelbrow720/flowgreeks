@@ -31,6 +31,7 @@ type Config struct {
 	APIKey     string
 	Gateway    string // informational; dbn-go selects gateway per dataset
 	BufferSize int    // tick channel buffer; defaults to 4096
+	Diagnostic bool   // enable verbose RType counter + symbol mapping logging
 }
 
 const defaultBufferSize = 4096
@@ -235,8 +236,16 @@ func (c *Client) run(ctx context.Context, ds feed.Dataset, cl *dbn_live.LiveClie
 	}
 
 	v := &visitor{
-		client: c,
-		meta:   make(map[uint32]instrumentMeta),
+		client:    c,
+		dataset:   ds,
+		meta:      make(map[uint32]instrumentMeta),
+		rtypeHits: make(map[uint8]uint64),
+	}
+
+	// Periodic diagnostic dump per dataset.
+	if c.cfg.Diagnostic {
+		c.wg.Add(1)
+		go v.diagnosticLoop(ctx)
 	}
 
 	for {
@@ -311,21 +320,83 @@ func (c *Client) pushTick(t feed.Tick) {
 // so symbol resolution is O(1) on the hot path.
 type visitor struct {
 	dbn.NullVisitor
-	client *Client
-	meta   map[uint32]instrumentMeta
+	client    *Client
+	dataset   feed.Dataset
+	meta      map[uint32]instrumentMeta
+
+	// Diagnostic counters (always populated; cheap).
+	mu           sync.Mutex
+	rtypeHits    map[uint8]uint64
+	mappingsSeen uint64
+	mappingsBad  uint64
+	sampleSyms   []string // first 10 symbols seen via mapping
+}
+
+func (v *visitor) bumpRType(rt uint8) {
+	v.mu.Lock()
+	v.rtypeHits[rt]++
+	v.mu.Unlock()
+}
+
+// diagnosticLoop logs message-type counters every 10s when Diagnostic is on.
+func (v *visitor) diagnosticLoop(ctx context.Context) {
+	defer v.client.wg.Done()
+	t := time.NewTicker(10 * time.Second)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			v.mu.Lock()
+			snap := make(map[uint8]uint64, len(v.rtypeHits))
+			for k, n := range v.rtypeHits {
+				snap[k] = n
+			}
+			mapSeen := v.mappingsSeen
+			mapBad := v.mappingsBad
+			samples := append([]string(nil), v.sampleSyms...)
+			v.mu.Unlock()
+			v.client.pushErr(fmt.Errorf("DIAG %s: rtype_hits=%v mappings=%d unresolved=%d sample_syms=%v",
+				v.dataset, snap, mapSeen, mapBad, samples))
+		}
+	}
 }
 
 func (v *visitor) OnSymbolMappingMsg(r *dbn.SymbolMappingMsg) error {
+	v.bumpRType(uint8(r.RType()))
 	raw := r.StypeOutSymbol
+	v.mu.Lock()
+	v.mappingsSeen++
+	if len(v.sampleSyms) < 10 {
+		v.sampleSyms = append(v.sampleSyms, fmt.Sprintf("in=%q out=%q stype_in=%d stype_out=%d",
+			r.StypeInSymbol, raw, r.StypeIn, r.StypeOut))
+	}
+	v.mu.Unlock()
 	if m, ok := resolveSymbol(raw); ok {
 		v.meta[r.Header.InstrumentID] = m
 		return nil
 	}
-	v.client.pushErr(fmt.Errorf("unresolved symbol mapping: %q (instrument_id=%d)", raw, r.Header.InstrumentID))
+	v.mu.Lock()
+	v.mappingsBad++
+	v.mu.Unlock()
+	v.client.pushErr(fmt.Errorf("unresolved symbol mapping %s: in=%q out=%q (instrument_id=%d)",
+		v.dataset, r.StypeInSymbol, raw, r.Header.InstrumentID))
+	return nil
+}
+
+func (v *visitor) OnSystemMsg(r *dbn.SystemMsg) error {
+	v.bumpRType(uint8(r.RType()))
+	if r.IsHeartbeat() {
+		return nil
+	}
+	msg := strings.TrimRight(string(r.Message[:]), "\x00")
+	v.client.pushErr(fmt.Errorf("dbn %s system: code=%d msg=%q", v.dataset, r.Code, msg))
 	return nil
 }
 
 func (v *visitor) OnMbp1(r *dbn.Mbp1Msg) error {
+	v.bumpRType(uint8(r.RType()))
 	meta, ok := v.meta[r.Header.InstrumentID]
 	if !ok {
 		return nil
@@ -337,6 +408,7 @@ func (v *visitor) OnMbp1(r *dbn.Mbp1Msg) error {
 }
 
 func (v *visitor) OnCmbp1(r *dbn.Cmbp1Msg) error {
+	v.bumpRType(uint8(r.RType()))
 	meta, ok := v.meta[r.Header.InstrumentID]
 	if !ok {
 		return nil
@@ -348,6 +420,7 @@ func (v *visitor) OnCmbp1(r *dbn.Cmbp1Msg) error {
 }
 
 func (v *visitor) OnMbp0(r *dbn.Mbp0Msg) error {
+	v.bumpRType(uint8(r.RType()))
 	meta, ok := v.meta[r.Header.InstrumentID]
 	if !ok {
 		return nil
@@ -359,8 +432,9 @@ func (v *visitor) OnMbp0(r *dbn.Mbp0Msg) error {
 }
 
 func (v *visitor) OnErrorMsg(r *dbn.ErrorMsg) error {
+	v.bumpRType(uint8(r.RType()))
 	msg := strings.TrimRight(string(r.Error[:]), "\x00")
-	v.client.pushErr(fmt.Errorf("dbn gateway: %s", msg))
+	v.client.pushErr(fmt.Errorf("dbn gateway %s: %s", v.dataset, msg))
 	return nil
 }
 
