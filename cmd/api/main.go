@@ -21,6 +21,7 @@ import (
 
 	"flowgreeks/internal/alerts"
 	"flowgreeks/internal/api"
+	"flowgreeks/internal/auth"
 	"flowgreeks/internal/bus"
 	"flowgreeks/internal/config"
 	"flowgreeks/internal/logger"
@@ -93,6 +94,26 @@ func main() {
 		os.Exit(1)
 	}
 	(&api.AlertHandlers{Engine: alertEng}).Mount(r)
+
+	// Auth: opt-in via AUTH_ENABLED=true. Mounts /auth/{signup,login,me}
+	// when JWT_SECRET is configured. Routes that should be gated wrap
+	// with auth.Middleware(issuer) — wiring left for the frontend
+	// integration milestone.
+	if cfg.Auth.JWTSecret != "" {
+		pool, err := pgxpool.New(rootCtx, cfg.Postgres.DSN())
+		if err != nil {
+			log.Warn("auth: postgres connect failed; /auth disabled", "err", err)
+		} else {
+			authIssuer := auth.NewIssuer(cfg.Auth.JWTSecret)
+			authStore := auth.NewPgStore(pool)
+			authH := &auth.Handlers{Store: authStore, Issuer: authIssuer}
+			authH.Mount(r)
+			r.With(auth.Middleware(authIssuer)).Get("/auth/me", authH.MeHandler())
+			log.Info("auth wired", "enabled_gate", cfg.Auth.Enabled)
+		}
+	} else {
+		log.Info("auth disabled (no JWT_SECRET set)")
+	}
 
 	live := &api.LiveHandler{
 		Broker:  broker,

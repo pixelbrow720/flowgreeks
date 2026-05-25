@@ -21,6 +21,12 @@ type Config struct {
 	NATS      NATSConfig
 	API       APIConfig
 	Log       LogConfig
+	Auth      AuthConfig
+}
+
+type AuthConfig struct {
+	JWTSecret string // HS256 secret; required when auth is enabled
+	Enabled   bool   // false in early dev so frontend can hit api without auth
 }
 
 type DatabentoConfig struct {
@@ -93,6 +99,10 @@ func Load() (*Config, error) {
 		Log: LogConfig{
 			Level:  getEnv("LOG_LEVEL", "info"),
 			Format: getEnv("LOG_FORMAT", "json"),
+		},
+		Auth: AuthConfig{
+			JWTSecret: os.Getenv("JWT_SECRET"),
+			Enabled:   getEnv("AUTH_ENABLED", "false") == "true",
 		},
 	}
 
