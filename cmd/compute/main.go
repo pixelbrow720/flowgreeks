@@ -32,6 +32,7 @@ import (
 	"flowgreeks/internal/greeks"
 	"flowgreeks/internal/logger"
 	"flowgreeks/internal/narrative"
+	"flowgreeks/internal/store"
 
 	"github.com/nats-io/nats.go"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
@@ -158,6 +159,23 @@ func main() {
 		feed.SymbolNDX: narrative.NewEngine(feed.SymbolNDX),
 	}
 
+	// State archive writer — best-effort. Failure to construct (postgres
+	// down, migration not applied) logs a warning and the rest of the
+	// compute pipeline keeps running without persistence.
+	stateWriter, err := store.NewStateWriter(rootCtx, cfg.Postgres.DSN(), log, store.StateWriterOpts{})
+	if err != nil {
+		log.Warn("state archive disabled", "err", err)
+		stateWriter = nil
+	} else {
+		go func() {
+			if err := stateWriter.Run(rootCtx); err != nil {
+				log.Warn("state writer Run exited", "err", err)
+			}
+		}()
+		defer func() { _ = stateWriter.Close() }()
+		log.Info("state archive writer running")
+	}
+
 	// ─── Subscribe to all ticks ───
 	for _, sym := range []feed.Symbol{feed.SymbolSPX, feed.SymbolNDX} {
 		s := sym
@@ -195,7 +213,7 @@ func main() {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		runAggregator(rootCtx, log, nc, pipelines, basis, dpiScorer, charmClock, narrators, sessionStart, sessionEnd)
+		runAggregator(rootCtx, log, nc, pipelines, basis, dpiScorer, charmClock, narrators, stateWriter, sessionStart, sessionEnd)
 	}()
 
 	// ─── Wait for signal ───
@@ -367,6 +385,7 @@ func runAggregator(ctx context.Context,
 	nc *nats.Conn, pipes map[feed.Symbol]*Pipeline, basis *dealer.BasisTracker,
 	dpiScorer *dealer.DPIScorer, charmClock *dealer.CharmClockClassifier,
 	narrators map[feed.Symbol]*narrative.Engine,
+	stateWriter *store.StateWriter,
 	sessionStart, sessionEnd time.Time) {
 
 	ticker := time.NewTicker(aggregatorTick)
@@ -444,6 +463,39 @@ func runAggregator(ctx context.Context,
 
 				publishState(nc, log, sym, p.spot, snap, view, rows,
 					breakdown, pulse, zone, charmVel, pinResult, sessionStart, sessionEnd)
+
+				if stateWriter != nil {
+					row := store.StateRow{
+						Ts:               now,
+						Symbol:           sym,
+						Spot:             p.spot,
+						BasisSmooth:      snap.BasisSmooth,
+						NetGEX:           view.NetGEX,
+						ZeroGamma:        view.ZeroGamma,
+						CallWall:         view.CallWall,
+						PutWall:          view.PutWall,
+						ExpectedMv:       view.ExpectedMv,
+						Regime:           view.Regime,
+						CharmZone:        zone,
+						CharmVelocity:    charmVel,
+						DPIComposite:     float32(breakdown.Composite()),
+						DPINetGamma:      float32(breakdown.NetGammaSign),
+						DPICharmVelocity: float32(breakdown.CharmVelocity),
+						DPIVanna:         float32(breakdown.VannaSensitivity),
+						DPITTC:           float32(breakdown.TimeToCloseDecay),
+						DPIFlow:          float32(breakdown.FlowConcentration),
+						PulseGamma:       float32(pulse.GammaPulse),
+						PulseCharm:       float32(pulse.CharmPulse),
+						PulseVanna:       float32(pulse.VannaPulse),
+						PulseTotal:       float32(pulse.TotalPulse),
+						PinActive:        pinResult.Active,
+						PinTopStrike:     pinResult.TopStrike,
+						PinTopProb:       float32(pinResult.TopProbability),
+					}
+					if err := stateWriter.Write(row); err != nil {
+						log.Warn("state writer drop", "err", err, "sym", sym)
+					}
+				}
 			}
 			if iter%30 == 0 {
 				log.Info("aggregator heartbeat",
