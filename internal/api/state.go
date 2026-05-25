@@ -22,13 +22,12 @@ import (
 	"github.com/nats-io/nats.go"
 )
 
-// StateKind identifies a stream emitted by the compute service. Currently
-// only "gex" (which carries the full per-second snapshot including DPI,
-// Flow Pulse, Charm zone). M5+ will split by stream type.
+// StateKind identifies a stream emitted by the compute service.
 type StateKind string
 
 const (
-	StateKindGEX StateKind = "gex"
+	StateKindGEX       StateKind = "gex"
+	StateKindNarrative StateKind = "narrative"
 )
 
 // Snapshot is a raw JSON snapshot from the compute service. We keep it as
@@ -158,13 +157,17 @@ func (s *Subscriber) matches(snap Snapshot) bool {
 	return true
 }
 
-// SubscribeNATS wires the cache + broker to the NATS state stream. Runs
-// until ctx is cancelled. Caller is expected to invoke this once at api
-// startup.
+// SubscribeNATS wires the cache + broker to the NATS state + narrative
+// streams. Runs until ctx is cancelled. Caller is expected to invoke this
+// once at api startup.
 //
-// Subjects subscribed: `state.>` (everything the compute service publishes).
+// Subjects subscribed:
+//
+//	state.>        — full per-second snapshots from compute (cached + fanned out)
+//	narrative.>    — narrative events from compute (fanned out, NOT cached
+//	                 because they're append events, not snapshots)
 func SubscribeNATS(ctx context.Context, nc *nats.Conn, cache *Cache, broker *Broker) error {
-	sub, err := nc.Subscribe("state.>", func(m *nats.Msg) {
+	stateSub, err := nc.Subscribe("state.>", func(m *nats.Msg) {
 		sym, kind, ok := parseStateSubject(m.Subject)
 		if !ok {
 			return
@@ -188,11 +191,46 @@ func SubscribeNATS(ctx context.Context, nc *nats.Conn, cache *Cache, broker *Bro
 		return fmt.Errorf("nats subscribe state.>: %w", err)
 	}
 
+	narrSub, err := nc.Subscribe("narrative.>", func(m *nats.Msg) {
+		sym, ok := parseNarrativeSubject(m.Subject)
+		if !ok {
+			return
+		}
+		var head struct {
+			TsNs uint64 `json:"ts_ns"`
+		}
+		_ = json.Unmarshal(m.Data, &head)
+		// Narrative events are time-series, not snapshots — don't cache.
+		broker.Publish(Snapshot{
+			Symbol: sym,
+			Kind:   StateKindNarrative,
+			Data:   append(json.RawMessage(nil), m.Data...),
+			TsNs:   head.TsNs,
+		})
+	})
+	if err != nil {
+		return fmt.Errorf("nats subscribe narrative.>: %w", err)
+	}
+
 	go func() {
 		<-ctx.Done()
-		_ = sub.Drain()
+		_ = stateSub.Drain()
+		_ = narrSub.Drain()
 	}()
 	return nil
+}
+
+// parseNarrativeSubject parses `narrative.<sym>` into our typed pair.
+func parseNarrativeSubject(subj string) (feed.Symbol, bool) {
+	parts := strings.Split(subj, ".")
+	if len(parts) != 2 || parts[0] != "narrative" {
+		return 0, false
+	}
+	sym := feed.ParseSymbol(strings.ToUpper(parts[1]))
+	if sym == feed.SymbolUnknown {
+		return 0, false
+	}
+	return sym, true
 }
 
 // parseStateSubject parses `state.<sym>.<kind>` into our typed pair.
