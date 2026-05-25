@@ -1,0 +1,209 @@
+// Package api implements the FlowGreeks REST + WebSocket frontend.
+//
+// State flow:
+//
+//	NATS state.<sym>.gex (compute publisher)
+//	  → Cache.Update (latest snapshot per symbol+kind)
+//	  → Broker.Publish (fan-out to subscribed WS connections)
+//
+// REST handlers read from Cache. WS handlers register a Subscriber on
+// the Broker for the streams they care about.
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"strings"
+	"sync"
+
+	"flowgreeks/internal/feed"
+
+	"github.com/nats-io/nats.go"
+)
+
+// StateKind identifies a stream emitted by the compute service. Currently
+// only "gex" (which carries the full per-second snapshot including DPI,
+// Flow Pulse, Charm zone). M5+ will split by stream type.
+type StateKind string
+
+const (
+	StateKindGEX StateKind = "gex"
+)
+
+// Snapshot is a raw JSON snapshot from the compute service. We keep it as
+// a json.RawMessage so the frontend deals with the shape directly without
+// us re-marshalling on every read.
+type Snapshot struct {
+	Symbol feed.Symbol
+	Kind   StateKind
+	Data   json.RawMessage
+	TsNs   uint64
+}
+
+// Cache holds the latest snapshot per (symbol, kind). Reads via Get are
+// lock-free relative to writes (RWMutex). Writes happen at compute's
+// publish rate (~1 Hz per symbol).
+type Cache struct {
+	mu      sync.RWMutex
+	entries map[string]Snapshot
+}
+
+func NewCache() *Cache {
+	return &Cache{entries: make(map[string]Snapshot, 8)}
+}
+
+func (c *Cache) Update(s Snapshot) {
+	c.mu.Lock()
+	c.entries[cacheKey(s.Symbol, s.Kind)] = s
+	c.mu.Unlock()
+}
+
+func (c *Cache) Get(sym feed.Symbol, kind StateKind) (Snapshot, bool) {
+	c.mu.RLock()
+	s, ok := c.entries[cacheKey(sym, kind)]
+	c.mu.RUnlock()
+	return s, ok
+}
+
+func cacheKey(sym feed.Symbol, kind StateKind) string {
+	return fmt.Sprintf("%d:%s", sym, kind)
+}
+
+// Broker fans out Snapshot events to subscribed WS connections.
+//
+// Concurrency contract: Publish is called from the NATS subscriber
+// goroutine; Subscribe / Unsubscribe from HTTP handler goroutines.
+// Each Subscriber owns its own bounded channel and a "drop on full"
+// policy so a slow client cannot block the publisher.
+type Broker struct {
+	mu          sync.RWMutex
+	subscribers map[*Subscriber]struct{}
+}
+
+func NewBroker() *Broker {
+	return &Broker{subscribers: make(map[*Subscriber]struct{}, 64)}
+}
+
+// Publish fans out the Snapshot to every Subscriber whose filter matches.
+// Drops to slow subscribers are silent — the Subscriber's Dropped counter
+// is incremented and surfaced via /metrics in M6.
+func (b *Broker) Publish(s Snapshot) {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	for sub := range b.subscribers {
+		if !sub.matches(s) {
+			continue
+		}
+		select {
+		case sub.ch <- s:
+		default:
+			sub.dropped++
+		}
+	}
+}
+
+// Subscribe registers a new Subscriber and returns it. Caller must call
+// Unsubscribe when done.
+func (b *Broker) Subscribe(buf int, filter SubFilter) *Subscriber {
+	if buf <= 0 {
+		buf = 64
+	}
+	sub := &Subscriber{
+		ch:     make(chan Snapshot, buf),
+		filter: filter,
+	}
+	b.mu.Lock()
+	b.subscribers[sub] = struct{}{}
+	b.mu.Unlock()
+	return sub
+}
+
+func (b *Broker) Unsubscribe(sub *Subscriber) {
+	b.mu.Lock()
+	delete(b.subscribers, sub)
+	b.mu.Unlock()
+	close(sub.ch)
+}
+
+// SubFilter narrows what a subscriber receives. Empty Symbols means "any
+// symbol"; empty Kinds means "any kind".
+type SubFilter struct {
+	Symbols map[feed.Symbol]struct{}
+	Kinds   map[StateKind]struct{}
+}
+
+// Subscriber is one WS connection's view onto the broker.
+type Subscriber struct {
+	ch      chan Snapshot
+	filter  SubFilter
+	dropped uint64
+}
+
+func (s *Subscriber) Events() <-chan Snapshot { return s.ch }
+
+func (s *Subscriber) Dropped() uint64 { return s.dropped }
+
+func (s *Subscriber) matches(snap Snapshot) bool {
+	if len(s.filter.Symbols) > 0 {
+		if _, ok := s.filter.Symbols[snap.Symbol]; !ok {
+			return false
+		}
+	}
+	if len(s.filter.Kinds) > 0 {
+		if _, ok := s.filter.Kinds[snap.Kind]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// SubscribeNATS wires the cache + broker to the NATS state stream. Runs
+// until ctx is cancelled. Caller is expected to invoke this once at api
+// startup.
+//
+// Subjects subscribed: `state.>` (everything the compute service publishes).
+func SubscribeNATS(ctx context.Context, nc *nats.Conn, cache *Cache, broker *Broker) error {
+	sub, err := nc.Subscribe("state.>", func(m *nats.Msg) {
+		sym, kind, ok := parseStateSubject(m.Subject)
+		if !ok {
+			return
+		}
+		// Peek ts_ns for staleness reporting; ignore parse failures.
+		var head struct {
+			TsNs uint64 `json:"ts_ns"`
+		}
+		_ = json.Unmarshal(m.Data, &head)
+
+		snap := Snapshot{
+			Symbol: sym,
+			Kind:   kind,
+			Data:   append(json.RawMessage(nil), m.Data...), // own the bytes
+			TsNs:   head.TsNs,
+		}
+		cache.Update(snap)
+		broker.Publish(snap)
+	})
+	if err != nil {
+		return fmt.Errorf("nats subscribe state.>: %w", err)
+	}
+
+	go func() {
+		<-ctx.Done()
+		_ = sub.Drain()
+	}()
+	return nil
+}
+
+// parseStateSubject parses `state.<sym>.<kind>` into our typed pair.
+func parseStateSubject(subj string) (feed.Symbol, StateKind, bool) {
+	parts := strings.Split(subj, ".")
+	if len(parts) != 3 || parts[0] != "state" {
+		return 0, "", false
+	}
+	sym := feed.ParseSymbol(strings.ToUpper(parts[1]))
+	if sym == feed.SymbolUnknown {
+		return 0, "", false
+	}
+	return sym, StateKind(parts[2]), true
+}
