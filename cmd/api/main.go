@@ -12,6 +12,7 @@ package main
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
@@ -19,11 +20,14 @@ import (
 	"time"
 
 	"flowgreeks/internal/api"
+	"flowgreeks/internal/bus"
 	"flowgreeks/internal/config"
 	"flowgreeks/internal/logger"
+	"flowgreeks/internal/replay"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/nats-io/nats.go"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 )
@@ -86,6 +90,17 @@ func main() {
 	}
 	r.Method(http.MethodGet, "/ws/live", live)
 
+	// Replay WS handler — best-effort. If Postgres or the replay
+	// publisher fail to construct, the rest of the api stays up; only
+	// /ws/replay returns 503.
+	if mgr := setupReplayManager(rootCtx, cfg, log); mgr != nil {
+		rh := &replay.WSHandler{Manager: mgr, Log: log}
+		r.Method(http.MethodGet, "/ws/replay/*", rh)
+		log.Info("replay manager ready")
+	} else {
+		log.Warn("replay manager unavailable; /ws/replay disabled")
+	}
+
 	srv := &http.Server{
 		Addr:              cfg.API.ListenAddr,
 		Handler:           r,
@@ -127,6 +142,40 @@ func healthHandler(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write([]byte(`{"status":"ok","service":"api"}`))
+}
+
+// setupReplayManager wires the dependencies a replay session needs:
+// pgxpool for the historical reader and a bus.Publisher to re-emit
+// ticks onto the same NATS subjects compute consumes from. Returns
+// nil if either dependency fails — the api binary stays up without
+// the replay surface in that case.
+func setupReplayManager(ctx context.Context, cfg *config.Config, log *slog.Logger) *replay.Manager {
+	pool, err := pgxpool.New(ctx, cfg.Postgres.DSN())
+	if err != nil {
+		log.Warn("replay: postgres connect failed", "err", err)
+		return nil
+	}
+	pingCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if err := pool.Ping(pingCtx); err != nil {
+		log.Warn("replay: postgres ping failed", "err", err)
+		pool.Close()
+		return nil
+	}
+	pub, err := bus.NewPublisher(ctx, cfg.NATS.URL)
+	if err != nil {
+		log.Warn("replay: nats publisher init failed", "err", err)
+		pool.Close()
+		return nil
+	}
+	go func() {
+		<-ctx.Done()
+		_ = pub.Close()
+		pool.Close()
+	}()
+
+	rd := replay.NewReader(pool)
+	return replay.NewManager(rd, pub, log.With("component", "replay"), replay.ManagerOpts{})
 }
 
 // corsMiddleware emits permissive CORS headers for the configured origins.
