@@ -21,6 +21,7 @@ type Handlers struct {
 func (h *Handlers) Mount(r chi.Router) {
 	r.Get("/api/snapshot/{symbol}", h.snapshot)
 	r.Get("/api/levels/{symbol}", h.levels)
+	r.Post("/api/simulate/{symbol}", h.simulate)
 }
 
 // snapshot returns the latest full state snapshot for a symbol.
