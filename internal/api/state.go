@@ -28,6 +28,7 @@ type StateKind string
 const (
 	StateKindGEX       StateKind = "gex"
 	StateKindNarrative StateKind = "narrative"
+	StateKindAlert     StateKind = "alert"
 )
 
 // Snapshot is a raw JSON snapshot from the compute service. We keep it as

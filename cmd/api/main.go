@@ -19,6 +19,7 @@ import (
 	"syscall"
 	"time"
 
+	"flowgreeks/internal/alerts"
 	"flowgreeks/internal/api"
 	"flowgreeks/internal/bus"
 	"flowgreeks/internal/config"
@@ -81,6 +82,17 @@ func main() {
 
 	handlers := &api.Handlers{Cache: cache, Broker: broker}
 	handlers.Mount(r)
+
+	// Alerts engine: subscribes to state.>, evaluates rules, delivers
+	// triggers to the broker as StateKindAlert (so /ws/live carries
+	// them) plus an in-process fanout sink for diagnostic /admin use.
+	alertEng := alerts.NewEngine()
+	alertEng.AddSink("broker", &api.BrokerSink{Broker: broker})
+	if err := api.SubscribeAlertsToNATS(rootCtx, nc, alertEng); err != nil {
+		log.Error("alerts subscribe failed", "err", err)
+		os.Exit(1)
+	}
+	(&api.AlertHandlers{Engine: alertEng}).Mount(r)
 
 	live := &api.LiveHandler{
 		Broker:  broker,
