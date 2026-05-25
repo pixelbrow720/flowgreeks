@@ -12,11 +12,20 @@
 
 ## Current state
 
-**Phase:** M9 (Narrative + integration) — **✅ COMPLETE**
+**Phase:** M0–M9 backend + post-M9 hardening (A–H) — **✅ COMPLETE**
 
-**Last session:** 2026-05-25 / 26 — Marathon: M0 through M9 backend complete in a single multi-day sprint. 12 commits on `main`.
+**Last session:** 2026-05-26 — Marathon continued through 8 post-M9 tracks (A–H). 20 commits on `main`. Backend + cold-path persistence + backtest REST + CI all green.
 
 ```
+123b418 ci: add GitHub Actions test workflow
+e434e58 feat(api): POST /api/backtest/run endpoint
+ca6a37a feat(compute,store): persist dealer_state_1s to TimescaleDB
+09cd4f3 E: auth scaffolding — JWT + bcrypt + middleware + user CRUD
+98b9d98 D: end-to-end pipeline integration test
+522b49c B: backtest engine — predicate-driven strategy validation
+2c5d085 C: alerts engine — rule evaluator + delivery + REST + WS bridge
+4527521 A: WS replay control plane (/ws/replay/{session_id})
+72fdf9f docs(progress): consolidate session checkpoint covering M0-M9
 8d7eb71 fix(api): subscribe to narrative.> for dashboard wiring
 ecff0bb M9: rule-based narrative engine + compute integration
 04f67c5 M8 phase 3: Pin Probability Engine + compute wiring
@@ -24,12 +33,9 @@ ecff0bb M9: rule-based narrative engine + compute integration
 3b5144c M8 phase 1: What-If Dealer Simulator
 5fe7a2e fix(dealer): cache NBBO so Lee-Ready can classify trade ticks
 4ac0030 M7 phase 1: replay reader + runner + CLI binary
-eef62c4 docs(progress): mark M4 complete, plan M7 replay next
 98c0d14 M4: REST + WebSocket API for live state delivery
 6c4861a M3: DPI scorer + Charm Clock zones + Flow Pulse oscillator
 4214229 fix(feed): bootstrap OPRA registry from Historical definition
-294ea42 diag(feed): FG_DIAG mode for vendor protocol introspection
-d3819ff fix(feed): cmbp-1 schema for OPRA.PILLAR
 bfd4d2d M2: Greeks + dealer + GEX + basis
 7cf6281 M0+M1: foundation + live tick ingest
 ```
@@ -42,43 +48,44 @@ bfd4d2d M2: Greeks + dealer + GEX + basis
 - ✅ M3: DPI composite + Charm Clock zones + Flow Pulse 3-line oscillator
 - ✅ M4: REST `/api/snapshot|/levels|/simulate` + WebSocket `/ws/live` with sub/unsub + heartbeat + drop-on-slow
 - ⏳ M5: Frontend — user is iterating on shadcn track in parallel (`flowgreeks-mockup/*-shadcn.html`)
-- ⏳ M6: Auth + billing + landing — deferred until launch readiness
+- ⏳ M6: Auth wiring + billing + landing — JWT/bcrypt scaffolding ready (track E), gating wiring deferred to launch
 - ✅ M7 phase 1: `cmd/replay` binary, reader pacing 1× / N× / 0× (unpaced), CLI flags
-- ⏳ M7 phase 2: `/ws/replay/<session_id>` playback control plane (deferred)
-- ⏳ M7 phase 3: Batch-mode backtest engine (deferred)
+- ✅ M7 phase 2: `/ws/replay/<session_id>` playback control plane (track A)
+- ✅ M7 phase 3: Backtest engine (track B) + REST `POST /api/backtest/run` (track G)
 - ✅ M8: What-If Dealer Simulator + `POST /api/simulate/{symbol}` + Pin Probability Engine
 - ✅ M9: Rule-based narrative engine, NATS publish, api fan-out integration
 
+**Post-M9 hardening tracks (A–H):**
+
+- ✅ **A** — WS replay control plane: `/ws/replay/{session_id}`, pause/resume/seek/speed (`internal/replay/ws.go`)
+- ✅ **B** — Backtest engine core: predicate-driven strategy validation, Sharpe/Sortino/maxDD (`internal/backtest/`)
+- ✅ **C** — Alerts engine: rule evaluator + delivery sinks + REST CRUD + WS bridge (`internal/alerts/`, `internal/api/alerts.go`)
+- ✅ **D** — End-to-end pipeline integration test (`internal/dealer/integration_test.go`, `internal/e2e/pipeline_test.go`)
+- ✅ **E** — Auth scaffolding: JWT issuer (HS256) + bcrypt store + middleware + `/auth/{signup,login,me}` (`internal/auth/`); gated by `JWT_SECRET` env
+- ✅ **F** — Persist `dealer_state_1s` to TimescaleDB: migration 0004 hypertable + `store.StateWriter` (batched COPY FROM) + compute wiring; 7d compression + 14mo retention
+- ✅ **G** — REST `POST /api/backtest/run`: reads `dealer_state_1s` archive, replays through backtest engine using `alerts.Rule` predicate triple (Kind+Threshold+StringArg), 30s deadline, returns Sharpe/maxDD/trades
+- ✅ **H** — GitHub Actions CI: `.github/workflows/test.yml` runs build+vet+test (with race + tidy-drift guard) + golangci-lint on push and PR
+
 **Backend test surface:**
 
-- 80+ unit + integration tests green across packages
-- End-to-end pipeline test (`internal/dealer/integration_test.go`) drives synthetic SPX chain through full M2+M3, validates non-zero outputs from every component
+- All packages green under `go test -race ./...`: alerts, api, auth, backtest, bus, dealer (incl. e2e integration), e2e, feed, feed/databento, feed/synthetic, greeks, narrative, replay, store
+- End-to-end pipeline test (`internal/dealer/integration_test.go`) drives synthetic SPX chain through full M2+M3, validates non-zero outputs from every component (DPI composite ~58, Charm zone classified, Flow Pulse non-zero)
 - Benchmarks under target across the board: BS 105ns, Greeks-All 259ns, IV solver 1.03µs, GEX-Aggregate 5.2µs/200-strike, classifier 71ns, position Apply 49ns, basis-Update 156ns, all zero-alloc on hot path
 
 **Live data status:**
 
 - GLBX.MDP3 (futures) end-to-end verified: Databento → ingest → NATS → archive → Postgres rows
-- OPRA.PILLAR (options) blocked: Databento auto-locked the account during prior debug session (~1 attempt/min triggered security heuristic). Manual unlock required via support; response 2-5 days. Code path verified correct via Python reference cross-check (`FLOWGREEKS/backend/app/ingestion/databento_live.py`); awaits unlock for live verification.
+- OPRA.PILLAR (options) blocked: Databento auto-locked the account during prior debug session. Code path verified correct via Python reference cross-check; awaits unlock for live verification.
 
 **Next concrete actions** (any order):
 
 1. Wait for OPRA unlock → run ingest + compute live during US market hours → verify SPX/NDX option strike matrix populates and state flows
-2. Build `cmd/replay` against historical archive (1y data we already own) to exercise M2-M9 with real session data without OPRA live
-3. M7 phase 2: WS replay control plane (`/ws/replay/<session_id>`) for the dashboard replay page
-4. M5 frontend integration (separate shadcn track)
-5. M6 auth + billing → soft launch
+2. Once `dealer_state_1s` has a few sessions of real data, exercise `POST /api/backtest/run` against real signals
+3. M5 frontend integration (separate shadcn track) — `/ws/live`, `/ws/replay/{id}`, `/api/snapshot`, `/api/simulate`, `/api/backtest/run`, `/api/alerts/rules` all wired and waiting
+4. M6 auth gate flip: set `AUTH_ENABLED=true` + `JWT_SECRET=<32+ char>`, wrap protected routes with `auth.Middleware(issuer)`
+5. Stress test 1000 concurrent WS clients (deferred to launch readiness)
 
 **Blockers:** Databento OPRA account lock (vendor-side, manual recovery).
-
-**Last session:** 2026-05-25 — Live smoke test executed during US market hours.
-- GLBX.MDP3 path verified end-to-end: 25k+ NATS msgs, 14k+ Postgres rows, 9 unique futures contracts (ES/NQ front-month + adjacent).
-- Compute service ran for 30+ aggregator iterations (1 per second), per-symbol pipelines wired correctly, subscribed to `ticks.spx.>` + `ticks.ndx.>` successfully.
-- OPRA.PILLAR delivered ZERO options data despite TCP connect + Subscribe accepted. Diagnosis: account has historical OPRA but not live OPRA entitlement. Verified via Databento REST: SPX.OPT parent symbology resolves fine on historical, list_publishers shows OPRA but live gateway delivers nothing.
-- Bug found and fixed live: OPRA schema name is `cmbp-1` (consolidated), our adapter was using `mbp-1`. Added `SchemaCMBP1`, `Cmbp1Msg` visitor, `convertCmbp1` converter. Reflected in code.
-
-**Next concrete action:** Add live OPRA entitlement on Databento dashboard. Once active, ingest will deliver SPX/NDX options ticks; compute will populate strike matrices and start publishing real DPI/GEX state.
-
-**Blockers:** Live OPRA entitlement (vendor-side, not code). Not blocking M3 code work — DPI/Charm/Pulse can be implemented and unit-tested with synthetic data.
 
 ---
 
@@ -166,6 +173,8 @@ Append-only. Date · context · decision.
   - `cmd/ingest` subscriptions now include `definition` + `statistics` schemas for OPRA (per Python reference DEFAULT_SCHEMAS pattern)
   - `feed.SchemaDefinition` + `feed.SchemaStatistics` constants added
 - **2026-05-26** — **Smoke test of bootstrap fix blocked: Databento auto-locked the account** (`auth_account_locked`, 403 across both REST and live gateway) due to repeated authentication attempts during the previous diagnostic sessions. Manual unlock required — operator must email Databento support or use account portal recovery flow. Code is correct per Python reference cross-check; verification deferred until account is reinstated.
+- **2026-05-26** — **Post-M9 hardening tracks A–H landed.** A: WS replay control plane (`/ws/replay/{session_id}`). B: backtest engine core. C: alerts engine + REST + WS bridge. D: end-to-end pipeline integration test. E: auth scaffolding (JWT HS256 + bcrypt + middleware), gated by `JWT_SECRET` env. F: `dealer_state_1s` cold-path archive — migration 0004, batched COPY FROM writer, compute aggregator wiring. G: `POST /api/backtest/run` over the new archive, reusing `alerts.Rule` predicate triple so saved alerts are backtest-callable without redefinition. H: GitHub Actions test workflow (build+vet+test with race + tidy-drift guard, golangci-lint).
+- **2026-05-26** — **integration_test future-expiry fix.** `greeks.TimeToExpiryYears` returns 0 once we're past 16:00 ET on the expiry date. The synthetic-SPX integration test was using "today" for the expiry, which made it deterministic only when run before the close — past 16:00 ET the IV solver never fired and `quotesSeen` stayed at 0. Switched the test to `tomorrowYYYYMMDD()` so it's wall-clock-independent and CI runs reliably.
 
 ---
 
