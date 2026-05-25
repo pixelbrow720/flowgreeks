@@ -12,7 +12,63 @@
 
 ## Current state
 
-**Phase:** M2 (Greeks + dealer engine) — **CODE DONE, LIVE PARTIAL VERIFIED**
+**Phase:** M9 (Narrative + integration) — **✅ COMPLETE**
+
+**Last session:** 2026-05-25 / 26 — Marathon: M0 through M9 backend complete in a single multi-day sprint. 12 commits on `main`.
+
+```
+8d7eb71 fix(api): subscribe to narrative.> for dashboard wiring
+ecff0bb M9: rule-based narrative engine + compute integration
+04f67c5 M8 phase 3: Pin Probability Engine + compute wiring
+54b8362 M8 phase 2: REST POST /api/simulate/{symbol}
+3b5144c M8 phase 1: What-If Dealer Simulator
+5fe7a2e fix(dealer): cache NBBO so Lee-Ready can classify trade ticks
+4ac0030 M7 phase 1: replay reader + runner + CLI binary
+eef62c4 docs(progress): mark M4 complete, plan M7 replay next
+98c0d14 M4: REST + WebSocket API for live state delivery
+6c4861a M3: DPI scorer + Charm Clock zones + Flow Pulse oscillator
+4214229 fix(feed): bootstrap OPRA registry from Historical definition
+294ea42 diag(feed): FG_DIAG mode for vendor protocol introspection
+d3819ff fix(feed): cmbp-1 schema for OPRA.PILLAR
+bfd4d2d M2: Greeks + dealer + GEX + basis
+7cf6281 M0+M1: foundation + live tick ingest
+```
+
+**Workstream coverage:**
+
+- ✅ M0: Project foundation (Go module, docker stack, migrations, slog, /metrics)
+- ✅ M1: Live tick ingest (Databento dbn-go adapter, OPRA bootstrap, NATS publisher, archive writer)
+- ✅ M2: Greeks engine (BS, IV solver, analytical) + dealer position + Lee-Ready + GEX aggregator + basis tracker
+- ✅ M3: DPI composite + Charm Clock zones + Flow Pulse 3-line oscillator
+- ✅ M4: REST `/api/snapshot|/levels|/simulate` + WebSocket `/ws/live` with sub/unsub + heartbeat + drop-on-slow
+- ⏳ M5: Frontend — user is iterating on shadcn track in parallel (`flowgreeks-mockup/*-shadcn.html`)
+- ⏳ M6: Auth + billing + landing — deferred until launch readiness
+- ✅ M7 phase 1: `cmd/replay` binary, reader pacing 1× / N× / 0× (unpaced), CLI flags
+- ⏳ M7 phase 2: `/ws/replay/<session_id>` playback control plane (deferred)
+- ⏳ M7 phase 3: Batch-mode backtest engine (deferred)
+- ✅ M8: What-If Dealer Simulator + `POST /api/simulate/{symbol}` + Pin Probability Engine
+- ✅ M9: Rule-based narrative engine, NATS publish, api fan-out integration
+
+**Backend test surface:**
+
+- 80+ unit + integration tests green across packages
+- End-to-end pipeline test (`internal/dealer/integration_test.go`) drives synthetic SPX chain through full M2+M3, validates non-zero outputs from every component
+- Benchmarks under target across the board: BS 105ns, Greeks-All 259ns, IV solver 1.03µs, GEX-Aggregate 5.2µs/200-strike, classifier 71ns, position Apply 49ns, basis-Update 156ns, all zero-alloc on hot path
+
+**Live data status:**
+
+- GLBX.MDP3 (futures) end-to-end verified: Databento → ingest → NATS → archive → Postgres rows
+- OPRA.PILLAR (options) blocked: Databento auto-locked the account during prior debug session (~1 attempt/min triggered security heuristic). Manual unlock required via support; response 2-5 days. Code path verified correct via Python reference cross-check (`FLOWGREEKS/backend/app/ingestion/databento_live.py`); awaits unlock for live verification.
+
+**Next concrete actions** (any order):
+
+1. Wait for OPRA unlock → run ingest + compute live during US market hours → verify SPX/NDX option strike matrix populates and state flows
+2. Build `cmd/replay` against historical archive (1y data we already own) to exercise M2-M9 with real session data without OPRA live
+3. M7 phase 2: WS replay control plane (`/ws/replay/<session_id>`) for the dashboard replay page
+4. M5 frontend integration (separate shadcn track)
+5. M6 auth + billing → soft launch
+
+**Blockers:** Databento OPRA account lock (vendor-side, manual recovery).
 
 **Last session:** 2026-05-25 — Live smoke test executed during US market hours.
 - GLBX.MDP3 path verified end-to-end: 25k+ NATS msgs, 14k+ Postgres rows, 9 unique futures contracts (ES/NQ front-month + adjacent).
@@ -26,7 +82,12 @@
 
 ---
 
-## Active milestone: M4 — ✅ COMPLETE
+## Active milestone: M0–M9 — ✅ BACKEND COMPLETE
+
+Detailed per-milestone DoD lives in [ROADMAP.md](ROADMAP.md). Top-of-file
+**Current state** section above is the source of truth for what's done
+and what's pending. The detailed checklists below are kept as a record
+of the journey but are no longer used as the working surface.
 
 See full DoD in [ROADMAP.md](ROADMAP.md#m4--api--websocket-2-weeks).
 
