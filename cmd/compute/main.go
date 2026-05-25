@@ -52,6 +52,7 @@ type Pipeline struct {
 	classifier *dealer.Classifier
 	positions  *dealer.PositionTracker
 	pulse      *dealer.FlowPulseTracker
+	quotes     *dealer.QuoteCache
 
 	// per-strike IV cache for solver warm-start
 	ivMu  sync.RWMutex
@@ -87,6 +88,7 @@ func newPipeline(sym feed.Symbol) *Pipeline {
 		classifier: dealer.NewClassifier(),
 		positions:  dealer.NewPositionTracker(),
 		pulse:      dealer.NewFlowPulseTracker(dealer.FlowPulseConfig{}),
+		quotes:     dealer.NewQuoteCache(),
 		ivCache:    make(map[ivKey]float64),
 		ivLast:     make(map[ivKey]float64),
 		flow5min:   make(map[uint32]int64),
@@ -219,6 +221,10 @@ func handleTick(p *Pipeline, basis *dealer.BasisTracker, t feed.Tick,
 		p.positions.SeedFromOI(t)
 
 	case feed.TickTypeQuote:
+		// Mirror the NBBO so trade ticks (which don't carry bid/ask) can
+		// be classified at trade time.
+		p.quotes.Update(t)
+
 		// Solve IV opportunistically. Warm-start from cache if present.
 		mid := (t.Bid + t.Ask) * 0.5
 		if mid <= 0 {
@@ -247,7 +253,9 @@ func handleTick(p *Pipeline, basis *dealer.BasisTracker, t feed.Tick,
 		}
 
 	case feed.TickTypeTrade:
-		// Set aggressor via Lee-Ready, then update dealer position.
+		// Fill bid/ask from cached NBBO so Lee-Ready can classify.
+		// Trade ticks from the live wire don't carry top-of-book.
+		p.quotes.Apply(&t)
 		t.Aggressor = p.classifier.Classify(t)
 		p.positions.Apply(t)
 
