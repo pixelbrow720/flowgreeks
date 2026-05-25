@@ -64,6 +64,11 @@ type Pipeline struct {
 	flowWindow  []flowSample
 	flow5min    map[uint32]int64
 
+	// trailing 5-min strike-test count for Pin Probability Engine. A
+	// "test" is a trade printed at a given strike; flow persistence
+	// rewards strikes that have been touched repeatedly near close.
+	pinFlow map[uint32]int
+
 	// per-strike Greeks (rebuilt on each aggregate tick)
 	// last spot estimate (from futures basis when available)
 	spot float64
@@ -80,6 +85,7 @@ type flowSample struct {
 	tsNs   int64
 	strike uint32
 	signed int64 // +size if customer bought, -size if customer sold
+	count  int   // 1 per trade — used for pin engine's strike-test counter
 }
 
 func newPipeline(sym feed.Symbol) *Pipeline {
@@ -92,6 +98,7 @@ func newPipeline(sym feed.Symbol) *Pipeline {
 		ivCache:    make(map[ivKey]float64),
 		ivLast:     make(map[ivKey]float64),
 		flow5min:   make(map[uint32]int64),
+		pinFlow:    make(map[uint32]int),
 	}
 }
 
@@ -183,7 +190,7 @@ func main() {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		runAggregator(rootCtx, log, nc, pipelines, basis, dpiScorer, charmClock)
+		runAggregator(rootCtx, log, nc, pipelines, basis, dpiScorer, charmClock, sessionStart, sessionEnd)
 	}()
 
 	// ─── Wait for signal ───
@@ -273,6 +280,7 @@ func handleTick(p *Pipeline, basis *dealer.BasisTracker, t feed.Tick,
 				tsNs:   int64(t.TsEvent),
 				strike: t.Strike,
 				signed: signed,
+				count:  1,
 			})
 			p.flowMu.Unlock()
 		}
@@ -316,8 +324,12 @@ func flow5MinPurge(p *Pipeline, nowNs int64) {
 	for k := range p.flow5min {
 		delete(p.flow5min, k)
 	}
+	for k := range p.pinFlow {
+		delete(p.pinFlow, k)
+	}
 	for _, s := range p.flowWindow {
 		p.flow5min[s.strike] += s.signed
+		p.pinFlow[s.strike] += s.count
 	}
 }
 
@@ -348,7 +360,8 @@ func runAggregator(ctx context.Context,
 		Warn(string, ...any)
 	},
 	nc *nats.Conn, pipes map[feed.Symbol]*Pipeline, basis *dealer.BasisTracker,
-	dpiScorer *dealer.DPIScorer, charmClock *dealer.CharmClockClassifier) {
+	dpiScorer *dealer.DPIScorer, charmClock *dealer.CharmClockClassifier,
+	sessionStart, sessionEnd time.Time) {
 
 	ticker := time.NewTicker(aggregatorTick)
 	defer ticker.Stop()
@@ -383,6 +396,10 @@ func runAggregator(ctx context.Context,
 				for k, v := range p.flow5min {
 					flowCopy[k] = v
 				}
+				pinFlowCopy := make(dealer.PinFlow, len(p.pinFlow))
+				for k, v := range p.pinFlow {
+					pinFlowCopy[k] = v
+				}
 				p.flowMu.Unlock()
 
 				breakdown := dpiScorer.Score(sym, view, rows, flowCopy, now)
@@ -390,6 +407,9 @@ func runAggregator(ctx context.Context,
 
 				charmVel := aggregateCharmVelocity(rows, p.spot)
 				zone := charmClock.Classify(sym, charmVel, now)
+
+				pinResult := dealer.EvaluatePin(rows, p.spot, pinFlowCopy, now,
+					sessionStart, sessionEnd, dealer.DefaultPinConfig())
 
 				// Roll over IV cache snapshot for next bucket's ivChange.
 				p.ivMu.Lock()
@@ -399,7 +419,7 @@ func runAggregator(ctx context.Context,
 				p.ivMu.Unlock()
 
 				publishState(nc, log, sym, p.spot, snap, view, rows,
-					breakdown, pulse, zone, charmVel)
+					breakdown, pulse, zone, charmVel, pinResult, sessionStart, sessionEnd)
 			}
 			if iter%30 == 0 {
 				log.Info("aggregator heartbeat",
@@ -462,9 +482,13 @@ func fillGreeks(p *Pipeline, rows []dealer.StrikeRow) {
 	}
 }
 
-// publishState fans out the computed state. For M3 we publish JSON for
-// observability (downstream consumers don't exist yet). M4 will replace
-// with a binary protocol if hot-path bandwidth becomes an issue.
+// publishState fans out the computed state. For M3+ we publish JSON for
+// observability (downstream consumers don't exist yet). M4+ replaces with
+// a binary protocol if hot-path bandwidth becomes an issue.
+//
+// sessionStart / sessionEnd are reserved for future state-output fields
+// (calendar metadata, time-to-close as a duration, etc). Currently
+// unused — pin already carries its own time-to-close minutes.
 func publishState(nc *nats.Conn,
 	log interface{ Warn(string, ...any) },
 	sym feed.Symbol, spot float64,
@@ -474,7 +498,11 @@ func publishState(nc *nats.Conn,
 	breakdown dealer.DPIBreakdown,
 	pulse dealer.FlowPulse,
 	zone dealer.CharmZone,
-	charmVel float64) {
+	charmVel float64,
+	pin dealer.PinResult,
+	sessionStart, sessionEnd time.Time) {
+	_ = sessionStart
+	_ = sessionEnd
 
 	type strikeOut struct {
 		Expiry      uint32  `json:"expiry"`
@@ -486,6 +514,14 @@ func publishState(nc *nats.Conn,
 		Charm       float64 `json:"charm"`
 		Vanna       float64 `json:"vanna"`
 		GEXNotional float64 `json:"gex_notional"`
+	}
+	type pinCandOut struct {
+		Strike          float64 `json:"strike"`
+		Probability     float64 `json:"probability"`
+		GammaStrength   float64 `json:"gamma_strength"`
+		DistanceFactor  float64 `json:"distance_factor"`
+		FlowPersistence float64 `json:"flow_persistence"`
+		TimeFactor      float64 `json:"time_factor"`
 	}
 	out := struct {
 		TsNs        uint64      `json:"ts_ns"`
@@ -518,6 +554,14 @@ func publishState(nc *nats.Conn,
 		CharmZone     uint8   `json:"charm_zone"`
 		CharmVelocity float64 `json:"charm_velocity_raw"`
 
+		Pin struct {
+			Active         bool        `json:"active"`
+			WindowMins     float64     `json:"window_mins"`
+			TopStrike      float64     `json:"top_strike"`
+			TopProbability float64     `json:"top_probability"`
+			Candidates     []pinCandOut `json:"candidates"`
+		} `json:"pin"`
+
 		Strikes     []strikeOut `json:"strikes"`
 	}{
 		TsNs:        uint64(time.Now().UnixNano()),
@@ -545,6 +589,27 @@ func publishState(nc *nats.Conn,
 	out.FlowPulse.Charm = pulse.CharmPulse
 	out.FlowPulse.Vanna = pulse.VannaPulse
 	out.FlowPulse.Total = pulse.TotalPulse
+
+	out.Pin.Active = pin.Active
+	out.Pin.WindowMins = pin.WindowMins
+	out.Pin.TopStrike = pin.TopStrike
+	out.Pin.TopProbability = pin.TopProbability
+	out.Pin.Candidates = make([]pinCandOut, 0, len(pin.Candidates))
+	for _, c := range pin.Candidates {
+		side := "C"
+		if c.GammaStrength == 0 && c.DistanceFactor == 0 {
+			// purely a defensive check; UI uses StrikePrice anyway
+		}
+		_ = side
+		out.Pin.Candidates = append(out.Pin.Candidates, pinCandOut{
+			Strike:          c.StrikePrice,
+			Probability:     c.Probability,
+			GammaStrength:   c.GammaStrength,
+			DistanceFactor:  c.DistanceFactor,
+			FlowPersistence: c.FlowPersistence,
+			TimeFactor:      c.TimeFactor,
+		})
+	}
 	for _, r := range rows {
 		out.Strikes = append(out.Strikes, strikeOut{
 			Expiry: r.Expiry, Strike: r.Strike, Side: uint8(r.Side),
