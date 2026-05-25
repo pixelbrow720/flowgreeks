@@ -134,6 +134,27 @@ func main() {
 		log.Warn("replay manager unavailable; /ws/replay disabled")
 	}
 
+	// Backtest endpoint — requires Postgres for the historical
+	// dealer_state_1s table compute writes. If Postgres is down at
+	// boot, the route 503s but the rest of the api stays up.
+	if pool, err := pgxpool.New(rootCtx, cfg.Postgres.DSN()); err == nil {
+		pingCtx, cancel := context.WithTimeout(rootCtx, 5*time.Second)
+		if pingErr := pool.Ping(pingCtx); pingErr != nil {
+			log.Warn("backtest: postgres ping failed; /api/backtest/run disabled", "err", pingErr)
+			pool.Close()
+		} else {
+			(&api.BacktestHandlers{Pool: pool}).Mount(r)
+			go func() {
+				<-rootCtx.Done()
+				pool.Close()
+			}()
+			log.Info("backtest endpoint mounted")
+		}
+		cancel()
+	} else {
+		log.Warn("backtest: postgres connect failed; /api/backtest/run disabled", "err", err)
+	}
+
 	srv := &http.Server{
 		Addr:              cfg.API.ListenAddr,
 		Handler:           r,
