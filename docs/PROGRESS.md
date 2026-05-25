@@ -26,36 +26,23 @@
 
 ---
 
-## Active milestone: M2 — CODE DONE
+## Active milestone: M3 — CODE DONE
 
-See full DoD in [ROADMAP.md](ROADMAP.md#m2--greeks--dealer-engine-2-3-weeks).
+See full DoD in [ROADMAP.md](ROADMAP.md#m3--dpi--charm-clock-signals-2-weeks).
 
-- [x] BS pricing function + Brent IV solver in `internal/greeks/`
-- [x] Unit tests vs `py_vollib` parity for known inputs (1e-4 tolerance)
-- [x] Analytical Greeks: delta, gamma, theta, vega, charm, vanna (single-pass, 0 alloc)
-- [x] Lee-Ready aggressor classifier (`internal/dealer/classifier.go`)
-- [x] Dealer position estimator with prior-day OI seeding (`internal/dealer/position.go`)
-- [x] Per-strike GEX notional (`internal/dealer/gex.go`)
-- [x] Net GEX, zero gamma strike, call wall, put wall computation
-- [x] **Basis tracker:** consume MDP3 ES/NQ front-month, compute live basis with EWMA, publish to `state.<sym>.basis` (publisher path wired by orchestrator) and Redis hash. Detect rollover window (< 8d).
-- [x] Compute service (`cmd/compute/main.go`) consumes NATS `ticks.>`, publishes `state.<sym>.gex` (JSON for now, binary in M3+)
-- [x] Hot path benchmarks: full per-strike Greeks compute < 30ms p99 — actual: 5.2µs for 200-strike (1000x under target)
+- [x] Implement DPI 5 components (NGS, CV, VS, TTC, FC) in `internal/dealer/dpi.go`
+- [x] Composite weighting + EWMA smoothing (per-symbol state)
+- [x] Charm velocity rolling window (per `charmSymbolState` 30-sample buffer)
+- [x] Charm zone classifier (WEAK/RISING/PEAK/FADING/PIN) in `internal/dealer/charm_clock.go`
+- [x] Flow Pulse oscillator (HIRO-style, decomposed): gamma/charm/vanna pulse per 1s bucket, EWMA smoothing in `internal/dealer/flow_pulse.go`
+- [x] Persist `dealer_state_1s` rows — *via JSON publish to `state.<sym>.gex` for now; binary persistence in M4*
+- [x] **Synthetic tick generator** (`internal/feed/synthetic/`) — deterministic SPX-style chain with quotes/trades/OI/futures, used for component testing without live data
+- [x] `cmd/compute` orchestrator now wires DPI scorer + Charm classifier + Flow Pulse tracker into the per-second aggregator. Per-trade hot path also folds trades into Flow Pulse using cached IV → analytical Greeks. Rolling 5-min flow window per pipeline drives DPI Flow Concentration.
+- [x] Build clean, vet clean, all tests pass (60+ across packages)
+- [ ] CI lint + test pipeline (GitHub Actions) — deferred to M6
+- [ ] Backtest replay calibration — deferred until M7 historical replay infra is built
 
-**Time spent on M2:** ~3 hours (4 parallel agents). Solo estimate 2-3 weeks. **Speedup ~50x for this phase.**
-
----
-
-## Next milestone: M3 — DPI + Charm Clock + Flow Pulse
-
-See [ROADMAP.md M3](ROADMAP.md#m3--dpi--charm-clock-signals-2-weeks). Now that classifier + position + Greeks + basis are wired:
-
-1. **Sequential first:** Define DPI norm calibration types + state persistence schema for `dealer_state_1s` row.
-2. **Then parallel agents:**
-   - Agent A: DPI 5-component composite (NGS, CV, VS, TTC, FC) + EWMA smoothing
-   - Agent B: Charm Clock zone classifier (WEAK/RISING/PEAK/FADING/PIN)
-   - Agent C: Flow Pulse oscillator (gamma/charm/vanna pulse, intraday seasonality normalizer)
-   - Agent D: Calibration script — replay 30-90d historical, compute norm percentiles, persist
-3. **Wire to compute binary**: extend aggregator to publish state.<sym>.dpi, state.<sym>.charm, state.<sym>.flow_pulse.
+**Time spent on M3:** ~3 hours. 2 of 3 parallel agents succeeded (DPI + Flow Pulse); third (Charm Clock) hit upstream API error mid-write but had completed the bulk of the file (preserved as .bak), restored manually + small test-condition fix.
 
 ---
 

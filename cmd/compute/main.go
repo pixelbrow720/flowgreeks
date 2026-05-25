@@ -51,10 +51,17 @@ type Pipeline struct {
 	symbol     feed.Symbol
 	classifier *dealer.Classifier
 	positions  *dealer.PositionTracker
+	pulse      *dealer.FlowPulseTracker
 
 	// per-strike IV cache for solver warm-start
 	ivMu  sync.RWMutex
 	ivCache map[ivKey]float64
+	ivLast  map[ivKey]float64 // ivCache one snapshot ago — for ivChange in pulse
+
+	// trailing 5-min signed flow per strike, for DPI flow concentration
+	flowMu      sync.Mutex
+	flowWindow  []flowSample
+	flow5min    map[uint32]int64
 
 	// per-strike Greeks (rebuilt on each aggregate tick)
 	// last spot estimate (from futures basis when available)
@@ -67,12 +74,22 @@ type ivKey struct {
 	side   feed.Side
 }
 
+// flowSample tracks one trade for the rolling 5-min flow window.
+type flowSample struct {
+	tsNs   int64
+	strike uint32
+	signed int64 // +size if customer bought, -size if customer sold
+}
+
 func newPipeline(sym feed.Symbol) *Pipeline {
 	return &Pipeline{
 		symbol:     sym,
 		classifier: dealer.NewClassifier(),
 		positions:  dealer.NewPositionTracker(),
+		pulse:      dealer.NewFlowPulseTracker(dealer.FlowPulseConfig{}),
 		ivCache:    make(map[ivKey]float64),
+		ivLast:     make(map[ivKey]float64),
+		flow5min:   make(map[uint32]int64),
 	}
 }
 
@@ -111,6 +128,22 @@ func main() {
 	}
 	basis := dealer.NewBasisTracker(dealer.DefaultBasisAlpha)
 
+	// Session bounds for DPI / Charm Clock components. Use today's
+	// 09:30-16:00 ET window in UTC. M4+ should pull from a calendar
+	// service; this hard-coded window is fine for development.
+	now := time.Now().UTC()
+	easternOffsetH := 4 // EDT; flip to 5 in winter (M4 calendar service handles DST)
+	sessionStart := time.Date(now.Year(), now.Month(), now.Day(),
+		9+easternOffsetH, 30, 0, 0, time.UTC)
+	sessionEnd := time.Date(now.Year(), now.Month(), now.Day(),
+		16+easternOffsetH, 0, 0, 0, time.UTC)
+
+	dpiScorer := dealer.NewDPIScorer(dealer.DPIConfig{
+		SessionStart: sessionStart,
+		SessionEnd:   sessionEnd,
+	})
+	charmClock := dealer.NewCharmClockClassifier(sessionStart, sessionEnd)
+
 	// ─── Subscribe to all ticks ───
 	for _, sym := range []feed.Symbol{feed.SymbolSPX, feed.SymbolNDX} {
 		s := sym
@@ -148,7 +181,7 @@ func main() {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		runAggregator(rootCtx, log, nc, pipelines, basis)
+		runAggregator(rootCtx, log, nc, pipelines, basis, dpiScorer, charmClock)
 	}()
 
 	// ─── Wait for signal ───
@@ -217,6 +250,66 @@ func handleTick(p *Pipeline, basis *dealer.BasisTracker, t feed.Tick,
 		// Set aggressor via Lee-Ready, then update dealer position.
 		t.Aggressor = p.classifier.Classify(t)
 		p.positions.Apply(t)
+
+		// Append to rolling flow window for DPI Flow Concentration.
+		var signed int64
+		switch t.Aggressor {
+		case feed.AggressorBuy:
+			signed = int64(t.Size)
+		case feed.AggressorSell:
+			signed = -int64(t.Size)
+		}
+		if signed != 0 {
+			p.flowMu.Lock()
+			p.flowWindow = append(p.flowWindow, flowSample{
+				tsNs:   int64(t.TsEvent),
+				strike: t.Strike,
+				signed: signed,
+			})
+			p.flowMu.Unlock()
+		}
+
+		// Forward to Flow Pulse — lookup current Greeks (best-effort:
+		// cached IV → analytical Greeks) and fold the trade in.
+		k := ivKey{expiry: t.Expiry, strike: t.Strike, side: t.Side}
+		p.ivMu.RLock()
+		iv := p.ivCache[k]
+		ivPrev := p.ivLast[k]
+		p.ivMu.RUnlock()
+		if iv > 0 {
+			years := greeks.TimeToExpiryYears(t.TsEvent, t.Expiry)
+			if years > 0 {
+				strike := feed.DecodeStrike(t.Strike)
+				spot := pipelineSpot(p)
+				g := greeks.All(spot, strike, years, defaultRate, defaultYield, iv, t.Side)
+				dealerPos := p.positions.Get(p.symbol, t.Expiry, t.Strike, t.Side)
+				ivChange := iv - ivPrev
+				p.pulse.OnTrade(t, dealerPos, g.Delta, g.Charm, g.Vanna, ivChange)
+			}
+		}
+	}
+}
+
+// flow5MinPurge drops samples older than 5 minutes from the rolling window
+// and rebuilds the per-strike net signed map. Called once per aggregator
+// tick (1 Hz) so the window cost stays bounded.
+func flow5MinPurge(p *Pipeline, nowNs int64) {
+	cutoff := nowNs - int64(5*time.Minute)
+	p.flowMu.Lock()
+	defer p.flowMu.Unlock()
+	keep := p.flowWindow[:0]
+	for _, s := range p.flowWindow {
+		if s.tsNs >= cutoff {
+			keep = append(keep, s)
+		}
+	}
+	p.flowWindow = keep
+
+	for k := range p.flow5min {
+		delete(p.flow5min, k)
+	}
+	for _, s := range p.flowWindow {
+		p.flow5min[s.strike] += s.signed
 	}
 }
 
@@ -246,7 +339,8 @@ func runAggregator(ctx context.Context,
 		Info(string, ...any)
 		Warn(string, ...any)
 	},
-	nc *nats.Conn, pipes map[feed.Symbol]*Pipeline, basis *dealer.BasisTracker) {
+	nc *nats.Conn, pipes map[feed.Symbol]*Pipeline, basis *dealer.BasisTracker,
+	dpiScorer *dealer.DPIScorer, charmClock *dealer.CharmClockClassifier) {
 
 	ticker := time.NewTicker(aggregatorTick)
 	defer ticker.Stop()
@@ -259,6 +353,7 @@ func runAggregator(ctx context.Context,
 			return
 		case <-ticker.C:
 			iter++
+			now := time.Now().UTC()
 			for sym, p := range pipes {
 				snap := basis.Snapshot(sym)
 				if snap.Spot > 0 {
@@ -272,7 +367,31 @@ func runAggregator(ctx context.Context,
 				}
 				fillGreeks(p, rows)
 				view := dealer.Aggregate(rows, p.spot)
-				publishState(nc, log, sym, p.spot, snap, view, rows)
+
+				flow5MinPurge(p, now.UnixNano())
+
+				p.flowMu.Lock()
+				flowCopy := make(map[uint32]int64, len(p.flow5min))
+				for k, v := range p.flow5min {
+					flowCopy[k] = v
+				}
+				p.flowMu.Unlock()
+
+				breakdown := dpiScorer.Score(sym, view, rows, flowCopy, now)
+				pulse := p.pulse.Snapshot(now)
+
+				charmVel := aggregateCharmVelocity(rows, p.spot)
+				zone := charmClock.Classify(sym, charmVel, now)
+
+				// Roll over IV cache snapshot for next bucket's ivChange.
+				p.ivMu.Lock()
+				for k, v := range p.ivCache {
+					p.ivLast[k] = v
+				}
+				p.ivMu.Unlock()
+
+				publishState(nc, log, sym, p.spot, snap, view, rows,
+					breakdown, pulse, zone, charmVel)
 			}
 			if iter%30 == 0 {
 				log.Info("aggregator heartbeat",
@@ -282,6 +401,29 @@ func runAggregator(ctx context.Context,
 			}
 		}
 	}
+}
+
+// aggregateCharmVelocity sums |charm × dealerPos × multiplier × spot| /
+// minutesPerYear across rows for the Charm Clock classifier input. Same
+// formula as DPI's CV component but pre-normalization.
+func aggregateCharmVelocity(rows []dealer.StrikeRow, spot float64) float64 {
+	if spot <= 0 {
+		return 0
+	}
+	const minutesPerYear = 525600.0
+	const contractMultiplier = 100.0
+	sum := 0.0
+	for _, r := range rows {
+		if r.DealerPos == 0 || r.Charm == 0 {
+			continue
+		}
+		v := r.Charm * float64(r.DealerPos) * contractMultiplier * spot
+		if v < 0 {
+			v = -v
+		}
+		sum += v
+	}
+	return sum / minutesPerYear
 }
 
 // fillGreeks populates Greeks fields on each row using cached IVs.
@@ -312,15 +454,19 @@ func fillGreeks(p *Pipeline, rows []dealer.StrikeRow) {
 	}
 }
 
-// publishState fans out the computed state. For M2 we publish JSON for
-// observability (downstream consumers don't exist yet). M3 will replace
+// publishState fans out the computed state. For M3 we publish JSON for
+// observability (downstream consumers don't exist yet). M4 will replace
 // with a binary protocol if hot-path bandwidth becomes an issue.
 func publishState(nc *nats.Conn,
 	log interface{ Warn(string, ...any) },
 	sym feed.Symbol, spot float64,
 	bs dealer.BasisSnapshot,
 	view dealer.AggregateView,
-	rows []dealer.StrikeRow) {
+	rows []dealer.StrikeRow,
+	breakdown dealer.DPIBreakdown,
+	pulse dealer.FlowPulse,
+	zone dealer.CharmZone,
+	charmVel float64) {
 
 	type strikeOut struct {
 		Expiry      uint32  `json:"expiry"`
@@ -345,6 +491,25 @@ func publishState(nc *nats.Conn,
 		PutWall     float64     `json:"put_wall"`
 		ExpectedMv  float64     `json:"expected_mv"`
 		Regime      uint8       `json:"regime"`
+
+		// M3 components
+		DPI struct {
+			Composite        float64 `json:"composite"`
+			NetGammaSign     float64 `json:"net_gamma_sign"`
+			CharmVelocity    float64 `json:"charm_velocity"`
+			VannaSensitivity float64 `json:"vanna_sensitivity"`
+			TimeToCloseDecay float64 `json:"time_to_close_decay"`
+			FlowConcentration float64 `json:"flow_concentration"`
+		} `json:"dpi"`
+		FlowPulse struct {
+			Gamma float64 `json:"gamma"`
+			Charm float64 `json:"charm"`
+			Vanna float64 `json:"vanna"`
+			Total float64 `json:"total"`
+		} `json:"flow_pulse"`
+		CharmZone     uint8   `json:"charm_zone"`
+		CharmVelocity float64 `json:"charm_velocity_raw"`
+
 		Strikes     []strikeOut `json:"strikes"`
 	}{
 		TsNs:        uint64(time.Now().UnixNano()),
@@ -358,8 +523,20 @@ func publishState(nc *nats.Conn,
 		PutWall:     view.PutWall,
 		ExpectedMv:  view.ExpectedMv,
 		Regime:      uint8(view.Regime),
+		CharmZone:   uint8(zone),
+		CharmVelocity: charmVel,
 		Strikes:     make([]strikeOut, 0, len(rows)),
 	}
+	out.DPI.Composite = breakdown.Composite()
+	out.DPI.NetGammaSign = breakdown.NetGammaSign
+	out.DPI.CharmVelocity = breakdown.CharmVelocity
+	out.DPI.VannaSensitivity = breakdown.VannaSensitivity
+	out.DPI.TimeToCloseDecay = breakdown.TimeToCloseDecay
+	out.DPI.FlowConcentration = breakdown.FlowConcentration
+	out.FlowPulse.Gamma = pulse.GammaPulse
+	out.FlowPulse.Charm = pulse.CharmPulse
+	out.FlowPulse.Vanna = pulse.VannaPulse
+	out.FlowPulse.Total = pulse.TotalPulse
 	for _, r := range rows {
 		out.Strikes = append(out.Strikes, strikeOut{
 			Expiry: r.Expiry, Strike: r.Strike, Side: uint8(r.Side),
