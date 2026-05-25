@@ -26,7 +26,32 @@
 
 ---
 
-## Active milestone: M3 — CODE DONE
+## Active milestone: M4 — ✅ COMPLETE
+
+See full DoD in [ROADMAP.md](ROADMAP.md#m4--api--websocket-2-weeks).
+
+- [x] REST endpoints: `GET /api/snapshot/{symbol}`, `GET /api/levels/{symbol}`
+- [x] WebSocket `/ws/live` with subscription model (subscribe/unsubscribe per symbol/kind)
+- [x] WS handles heartbeat (15s), bounded send channel, drop-on-slow-client
+- [x] Per-connection bounded send channel
+- [x] CORS middleware for development (allows configured origins)
+- [ ] OpenAPI / Postman collection (deferred to M6)
+- [ ] Stress test 1000 concurrent WS clients (deferred to M6 launch readiness)
+- [x] **End-to-end smoke test verified**: synthetic state publisher → NATS → api cache → REST returns full snapshot, projected levels, WS delivers live snapshot after subscribe
+
+**Time spent on M4:** ~2 hours (sequential, 3 parallel agents earlier had upstream errors so I built sequentially). All 10 unit tests pass + e2e smoke test verified.
+
+---
+
+## Next milestone: M7 — Replay + Backtest
+
+**Why M7 next, skipping M5/M6 for now:** Frontend (M5) is being built on a parallel shadcn track separately. Auth + billing (M6) doesn't need to land until launch readiness. M7 replay infrastructure unblocks testing M2 + M3 with real historical OPRA data we already own (1 year archive), without needing live OPRA gateway access.
+
+See [ROADMAP.md M7](ROADMAP.md#m7--replay--backtest-3-weeks). Plan:
+1. `cmd/replay` worker that reads ticks from Postgres `ticks` hypertable, replays at configurable speed (1×, 4×, 60×, etc.) into the same NATS subjects compute consumes from
+2. WS topic `/ws/replay/<session_id>` for playback control (play, pause, seek, speed)
+3. Frontend Replay page already mocked — wires straight up to `/ws/replay/...`
+4. Backtest engine: same replay machinery, batch mode (no WS), runs a signal across N days, outputs PnL/winrate/Sharpe
 
 See full DoD in [ROADMAP.md](ROADMAP.md#m3--dpi--charm-clock-signals-2-weeks).
 
