@@ -51,7 +51,11 @@ func TestEndToEnd_Pipeline_SyntheticSPX(t *testing.T) {
 		BasisPerSec:  20,
 		StrikeSteps:  20,
 		StrikeStep:   5,
-		Seed:         42,
+		// Always use a future expiry so this test is deterministic
+		// regardless of wall clock. The 4pm ET cutoff in
+		// TimeToExpiryYears makes "today" return 0 after the close.
+		ExpiryDate: tomorrowYYYYMMDD(),
+		Seed:       42,
 	})
 	ctx, cancel := context.WithTimeout(context.Background(), runDuration)
 	defer cancel()
@@ -105,6 +109,7 @@ func TestEndToEnd_Pipeline_SyntheticSPX(t *testing.T) {
 				oiSeen++
 			case feed.TickTypeQuote:
 				quotes.Update(tick)
+				quotesSeen++
 				mid := (tick.Bid + tick.Ask) * 0.5
 				if mid <= 0 {
 					continue
@@ -124,11 +129,11 @@ func TestEndToEnd_Pipeline_SyntheticSPX(t *testing.T) {
 				if res.Converged {
 					ivCache[k] = res.IV
 				}
-				quotesSeen++
 			case feed.TickTypeTrade:
 				quotes.Apply(&tick)
 				tick.Aggressor = classifier.Classify(tick)
 				positions.Apply(tick)
+				tradesSeen++
 
 				switch tick.Aggressor {
 				case feed.AggressorBuy:
@@ -147,7 +152,6 @@ func TestEndToEnd_Pipeline_SyntheticSPX(t *testing.T) {
 						pulse.OnTrade(tick, dealerPos, g.Delta, g.Charm, g.Vanna, 0)
 					}
 				}
-				tradesSeen++
 			}
 		}
 	}
@@ -264,4 +268,13 @@ func aggregateCharmVelocity(rows []dealer.StrikeRow, spot float64) float64 {
 		sum += v
 	}
 	return sum / minutesPerYear
+}
+
+// tomorrowYYYYMMDD returns next trading-day's expiry packed as YYYYMMDD,
+// so the test stays deterministic across wall-clock time. Using "today"
+// breaks after 16:00 ET when TimeToExpiryYears returns 0 and the IV
+// solver never runs.
+func tomorrowYYYYMMDD() uint32 {
+	t := time.Now().UTC().Add(24 * time.Hour)
+	return uint32(t.Year()*10000 + int(t.Month())*100 + t.Day())
 }
