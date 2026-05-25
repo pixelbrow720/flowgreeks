@@ -100,11 +100,21 @@ func main() {
 	}
 
 	subs := []feed.Subscription{
-		// OPRA.PILLAR uses CONSOLIDATED schemas (cmbp-1, not mbp-1)
+		// OPRA.PILLAR consolidated schemas. definition + statistics are
+		// required because the live gateway does not broadcast
+		// SymbolMappingMsg for parent subscriptions — the adapter
+		// bootstraps via Historical and definition keeps the registry
+		// fresh as new strikes list intraday. statistics carries OI +
+		// cumulative volume snapshots used by the dealer-position
+		// estimator.
+		{Dataset: feed.DatasetOPRAPillar, Schema: feed.SchemaDefinition, Symbol: feed.SymbolSPX},
 		{Dataset: feed.DatasetOPRAPillar, Schema: feed.SchemaCMBP1, Symbol: feed.SymbolSPX},
 		{Dataset: feed.DatasetOPRAPillar, Schema: feed.SchemaTrades, Symbol: feed.SymbolSPX},
+		{Dataset: feed.DatasetOPRAPillar, Schema: feed.SchemaStatistics, Symbol: feed.SymbolSPX},
+		{Dataset: feed.DatasetOPRAPillar, Schema: feed.SchemaDefinition, Symbol: feed.SymbolNDX},
 		{Dataset: feed.DatasetOPRAPillar, Schema: feed.SchemaCMBP1, Symbol: feed.SymbolNDX},
 		{Dataset: feed.DatasetOPRAPillar, Schema: feed.SchemaTrades, Symbol: feed.SymbolNDX},
+		{Dataset: feed.DatasetOPRAPillar, Schema: feed.SchemaStatistics, Symbol: feed.SymbolNDX},
 		// GLBX.MDP3 single-venue schemas for ES/NQ futures (basis tracking)
 		{Dataset: feed.DatasetCMEGlobex, Schema: feed.SchemaMBP1, Symbol: feed.SymbolSPX},
 		{Dataset: feed.DatasetCMEGlobex, Schema: feed.SchemaMBP1, Symbol: feed.SymbolNDX},

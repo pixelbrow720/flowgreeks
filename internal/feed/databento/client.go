@@ -43,9 +43,13 @@ type Client struct {
 	mu       sync.Mutex
 	clients  map[feed.Dataset]*dbn_live.LiveClient
 	subs     map[feed.Dataset][]pendingSub
-	connOnce bool
-	started  bool
-	stopped  bool
+	// bootstrapMeta is the pre-populated instrument_id -> contract map per
+	// dataset, sourced from the Historical definition schema. Required for
+	// OPRA where the live gateway does not broadcast SymbolMappingMsg.
+	bootstrapMeta map[feed.Dataset]map[uint32]instrumentMeta
+	connOnce      bool
+	started       bool
+	stopped       bool
 
 	ticks chan feed.Tick
 	errs  chan error
@@ -69,11 +73,12 @@ func New(cfg Config) (*Client, error) {
 		cfg.BufferSize = defaultBufferSize
 	}
 	return &Client{
-		cfg:     cfg,
-		clients: make(map[feed.Dataset]*dbn_live.LiveClient),
-		subs:    make(map[feed.Dataset][]pendingSub),
-		ticks:   make(chan feed.Tick, cfg.BufferSize),
-		errs:    make(chan error, 64),
+		cfg:           cfg,
+		clients:       make(map[feed.Dataset]*dbn_live.LiveClient),
+		subs:          make(map[feed.Dataset][]pendingSub),
+		bootstrapMeta: make(map[feed.Dataset]map[uint32]instrumentMeta),
+		ticks:         make(chan feed.Tick, cfg.BufferSize),
+		errs:          make(chan error, 64),
 	}, nil
 }
 
@@ -93,6 +98,12 @@ func (c *Client) Connect(ctx context.Context) error {
 
 // Subscribe registers interest. Multiple calls are additive. Each call may
 // open a new dbn-go LiveClient if its dataset hasn't been seen yet.
+//
+// For datasets that don't broadcast SymbolMappingMsg over the live wire
+// (notably OPRA.PILLAR), Subscribe also pulls a definition snapshot from
+// the Historical API and seeds the per-dataset registry. Without this,
+// the live visitor would drop every record because instrument_id can't
+// be resolved.
 func (c *Client) Subscribe(ctx context.Context, subs []feed.Subscription) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -103,6 +114,9 @@ func (c *Client) Subscribe(ctx context.Context, subs []feed.Subscription) error 
 		return errors.New("databento: cannot Subscribe after Start")
 	}
 
+	// Group requested parent symbols per dataset so we can fetch a single
+	// definition batch per dataset instead of per Subscribe call.
+	parents := make(map[feed.Dataset]map[string]struct{})
 	for _, s := range subs {
 		client, err := c.ensureClient(s.Dataset)
 		if err != nil {
@@ -119,8 +133,46 @@ func (c *Client) Subscribe(ctx context.Context, subs []feed.Subscription) error 
 			schema: s.Schema,
 			symbol: s.Symbol,
 		})
+		if needsBootstrap(s.Dataset) {
+			set, ok := parents[s.Dataset]
+			if !ok {
+				set = make(map[string]struct{})
+				parents[s.Dataset] = set
+			}
+			for _, p := range req.Symbols {
+				set[p] = struct{}{}
+			}
+		}
 	}
+
+	for ds, set := range parents {
+		list := make([]string, 0, len(set))
+		for p := range set {
+			list = append(list, p)
+		}
+		meta, err := bootstrapDataset(c.cfg.APIKey, ds, list)
+		if err != nil {
+			c.pushErr(fmt.Errorf("bootstrap %s skipped: %w", ds, err))
+			continue
+		}
+		c.bootstrapMeta[ds] = meta
+	}
+
 	return nil
+}
+
+// needsBootstrap reports whether a dataset's live gateway omits
+// SymbolMappingMsg and therefore requires a Historical pre-fetch.
+//
+// OPRA.PILLAR: parent symbology subscriptions get instrument records
+// directly without a mapping. Confirmed empirically (see PROGRESS.md
+// 2026-05-25 OPRA diagnostic) and by the Python reference implementation
+// at FLOWGREEKS/backend/app/ingestion/databento_live.py.
+//
+// GLBX.MDP3: gateway broadcasts SymbolMappingMsg on Subscribe — no
+// bootstrap needed.
+func needsBootstrap(ds feed.Dataset) bool {
+	return ds == feed.DatasetOPRAPillar
 }
 
 // ensureClient lazily creates and authenticates a LiveClient for a dataset.
@@ -240,6 +292,20 @@ func (c *Client) run(ctx context.Context, ds feed.Dataset, cl *dbn_live.LiveClie
 		dataset:   ds,
 		meta:      make(map[uint32]instrumentMeta),
 		rtypeHits: make(map[uint8]uint64),
+	}
+
+	// Seed the visitor's instrument map from the Historical bootstrap
+	// snapshot (if any). For OPRA this is required — the live gateway
+	// won't broadcast mappings for parent subscriptions.
+	c.mu.Lock()
+	if pre, ok := c.bootstrapMeta[ds]; ok {
+		for k, m := range pre {
+			v.meta[k] = m
+		}
+	}
+	c.mu.Unlock()
+	if len(v.meta) > 0 {
+		c.pushErr(fmt.Errorf("dbn %s: registry seeded from historical (%d instruments)", ds, len(v.meta)))
 	}
 
 	// Periodic diagnostic dump per dataset.
@@ -392,6 +458,20 @@ func (v *visitor) OnSystemMsg(r *dbn.SystemMsg) error {
 	}
 	msg := strings.TrimRight(string(r.Message[:]), "\x00")
 	v.client.pushErr(fmt.Errorf("dbn %s system: code=%d msg=%q", v.dataset, r.Code, msg))
+	return nil
+}
+
+// OnInstrumentDefMsg handles definition records arriving over the live
+// wire. New strikes listed mid-session land here so the registry stays
+// fresh without a re-bootstrap.
+func (v *visitor) OnInstrumentDefMsg(r *dbn.InstrumentDefMsg) error {
+	v.bumpRType(uint8(r.RType()))
+	raw := dbnFixedString(r.RawSymbol[:])
+	m, ok := resolveSymbol(raw)
+	if !ok {
+		return nil
+	}
+	v.meta[r.Header.InstrumentID] = m
 	return nil
 }
 

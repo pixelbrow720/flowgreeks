@@ -192,11 +192,13 @@ const (
 type Schema string
 
 const (
-	SchemaMBP1   Schema = "mbp-1"   // top-of-book single venue (GLBX.MDP3)
-	SchemaCMBP1  Schema = "cmbp-1"  // consolidated MBP-1 across exchanges (OPRA.PILLAR)
-	SchemaTrades Schema = "trades"  // trade prints only
-	SchemaTBBO   Schema = "tbbo"    // trade + BBO at trade time (GLBX)
-	SchemaTCBBO  Schema = "tcbbo"   // trade + consolidated BBO (OPRA)
+	SchemaMBP1       Schema = "mbp-1"      // top-of-book single venue (GLBX.MDP3)
+	SchemaCMBP1      Schema = "cmbp-1"     // consolidated MBP-1 across exchanges (OPRA.PILLAR)
+	SchemaTrades     Schema = "trades"     // trade prints only
+	SchemaTBBO       Schema = "tbbo"       // trade + BBO at trade time (GLBX)
+	SchemaTCBBO      Schema = "tcbbo"      // trade + consolidated BBO (OPRA)
+	SchemaDefinition Schema = "definition" // instrument definitions (strike, expiry, side)
+	SchemaStatistics Schema = "statistics" // open interest + cumulative volume snapshots
 )
 
 // ─── Helpers ──────────────────────────────────────────────────────────────

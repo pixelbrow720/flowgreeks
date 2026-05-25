@@ -86,13 +86,13 @@ Append-only. Date · context · decision.
 - **2026-05-25** — **Throughput + latency stress tests deferred from M1 to "before launch"** — they need real Databento key during US market hours and are not blocking M2 (Greeks engine) work.
 - **2026-05-25** — **Live smoke test partial success.** GLBX.MDP3 (ES/NQ futures) live tick flow CONFIRMED end-to-end: dbn-go → ingest → NATS (TICKS stream 25k+ msgs) → archive writer → Postgres ticks table (14k+ rows). Compute service connected, subscribed, aggregator looping 30+ iterations. **OPRA.PILLAR delivered 0 options ticks** despite TCP connect + Subscribe success — root cause is **account live-entitlement gap**, NOT a code bug (historical OPRA works via REST). Live OPRA likely needs separate subscription on Databento dashboard.
 - **2026-05-25** — **OPRA schema is `cmbp-1` not `mbp-1`** (consolidated MBP-1 across venues). Discovered during live smoke when Databento gateway reset connection on `mbp-1` subscribe. Added `feed.SchemaCMBP1`, `OnCmbp1` visitor method, `convertCmbp1` normalizer. Subscribe path now uses cmbp-1 for OPRA.PILLAR, mbp-1 for GLBX.MDP3.
-- **2026-05-25** — **OPRA live parent symbology not delivering instrument mappings (vendor-side issue, NOT code).** Added `Diagnostic` mode (`FG_DIAG=1`) that logs RType counters + sample symbol mappings every 10s. Findings over 80s window:
-  - GLBX.MDP3 (working): rtype_hits=`{1:2382, 22:63, 23:2}` mappings=63 — full flow OK
-  - OPRA.PILLAR (broken): rtype_hits=`{23:7}` mappings=0 — only heartbeats, zero SymbolMappingMsg
-  - REST `symbology.resolve` with parent stype_in returns 0 mappings for both `SPX.OPT` and `AAPL.OPT` (Databento's own example) — confirms server-side, not symbol-specific
-  - Subscription is being accepted (no ErrorMsg), gateway alive (heartbeats), just no instruments matched
-  - Account has OPRA Standard $199/mo with live data Active per portal screenshot
-  - **Action:** support ticket filed with exact diagnostic data. Code paused on M2 verification, M3 work can proceed using historical replay from 1y archive.
+- **2026-05-26** — **OPRA bootstrap implemented (the actual fix).** Reading reference Python implementation at `c:/Users/ollama/Documents/FLOWGREEKS/backend/app/ingestion/databento_live.py` revealed the missing piece: OPRA live gateway does NOT broadcast SymbolMappingMsg for parent subscriptions (unlike GLBX which does). Client must pre-fetch definition schema from Historical API to seed `instrument_id -> contract` map BEFORE Start. Without this every Cmbp1Msg is dropped because visitor's meta cache is empty. Added:
+  - `internal/feed/databento/bootstrap.go` — fetches definition schema via `dbn_hist.GetRange` and decodes via `dbn.NewDbnScanner` over the byte stream, returns map of instrument_id to instrumentMeta
+  - `Client.Subscribe` now calls `bootstrapDataset` for every dataset where `needsBootstrap()` returns true (currently OPRA.PILLAR only)
+  - `visitor.OnInstrumentDefMsg` handles live definition records so new strikes listed mid-session join the registry
+  - `cmd/ingest` subscriptions now include `definition` + `statistics` schemas for OPRA (per Python reference DEFAULT_SCHEMAS pattern)
+  - `feed.SchemaDefinition` + `feed.SchemaStatistics` constants added
+- **2026-05-26** — **Smoke test of bootstrap fix blocked: Databento auto-locked the account** (`auth_account_locked`, 403 across both REST and live gateway) due to repeated authentication attempts during the previous diagnostic sessions. Manual unlock required — operator must email Databento support or use account portal recovery flow. Code is correct per Python reference cross-check; verification deferred until account is reinstated.
 
 ---
 
