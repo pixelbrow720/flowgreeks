@@ -176,7 +176,17 @@ func (w *ArchiveWriter) Run(ctx context.Context) error {
 		if len(batch) == 0 {
 			return
 		}
-		if err := w.copyBatch(ctx, batch); err != nil {
+		// Steady-state flushes use the caller's ctx so a long-cancel
+		// short-circuits in-progress COPY. Shutdown flushes (ctx
+		// already cancelled) get a fresh deadline so the final batch
+		// actually lands instead of returning ctx.Err immediately.
+		flushCtx := ctx
+		if ctx.Err() != nil {
+			var cancel context.CancelFunc
+			flushCtx, cancel = context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+		}
+		if err := w.copyBatch(flushCtx, batch); err != nil {
 			w.log.Error("archive: flush failed",
 				"reason", reason,
 				"batch_size", len(batch),

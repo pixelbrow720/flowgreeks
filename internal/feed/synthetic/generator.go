@@ -75,15 +75,17 @@ func (c *Config) Defaults() {
 	}
 }
 
-// Generator emits feed.Tick values from a single goroutine.
+// Generator emits feed.Tick values from goroutines launched by Start.
 type Generator struct {
 	cfg     Config
+	rngMu   sync.Mutex // guards rng (math/rand.Rand is not goroutine-safe)
 	rng     *rand.Rand
 	mu      sync.Mutex
 	spot    float64
 	out     chan feed.Tick
 	stop    chan struct{}
 	stopped bool
+	wg      sync.WaitGroup // tracks producer goroutines
 }
 
 // New constructs a Generator. Call Start() to begin emission.
@@ -104,6 +106,7 @@ func (g *Generator) Ticks() <-chan feed.Tick { return g.out }
 // Start begins generating ticks at the configured rates. Returns when
 // ctx is cancelled or Stop is called.
 func (g *Generator) Start(ctx context.Context) {
+	g.wg.Add(5)
 	go g.runSpot(ctx)
 	go g.runQuotes(ctx)
 	go g.runTrades(ctx)
@@ -111,15 +114,20 @@ func (g *Generator) Start(ctx context.Context) {
 	go g.emitOpenOI(ctx)
 }
 
-// Stop ends generation cleanly.
+// Stop ends generation cleanly. Idempotent. Closes the stop channel
+// first so producer goroutines exit, waits for them via wg, THEN
+// closes the output channel — closing first would panic the producers
+// mid-send.
 func (g *Generator) Stop() {
 	g.mu.Lock()
-	defer g.mu.Unlock()
 	if g.stopped {
+		g.mu.Unlock()
 		return
 	}
 	g.stopped = true
 	close(g.stop)
+	g.mu.Unlock()
+	g.wg.Wait()
 	close(g.out)
 }
 
@@ -129,8 +137,28 @@ func (g *Generator) Spot() float64 {
 	return g.spot
 }
 
+// rng helpers — math/rand.Rand is not goroutine-safe, so every call
+// goes through these locked accessors. Keeps the producer goroutines
+// race-free without scattering rngMu lock/unlock across the file.
+func (g *Generator) randIntn(n int) int {
+	g.rngMu.Lock()
+	defer g.rngMu.Unlock()
+	return g.rng.Intn(n)
+}
+func (g *Generator) randNorm() float64 {
+	g.rngMu.Lock()
+	defer g.rngMu.Unlock()
+	return g.rng.NormFloat64()
+}
+func (g *Generator) randFloat() float64 {
+	g.rngMu.Lock()
+	defer g.rngMu.Unlock()
+	return g.rng.Float64()
+}
+
 // runSpot updates the spot price ~10x/sec via geometric Brownian motion.
 func (g *Generator) runSpot(ctx context.Context) {
+	defer g.wg.Done()
 	t := time.NewTicker(100 * time.Millisecond)
 	defer t.Stop()
 	dt := 0.1
@@ -141,9 +169,9 @@ func (g *Generator) runSpot(ctx context.Context) {
 		case <-g.stop:
 			return
 		case <-t.C:
+			noise := g.cfg.Vol * math.Sqrt(dt) * g.randNorm()
 			g.mu.Lock()
 			drift := g.cfg.Drift * dt
-			noise := g.cfg.Vol * math.Sqrt(dt) * g.rng.NormFloat64()
 			g.spot *= math.Exp(drift + noise)
 			g.mu.Unlock()
 		}
@@ -160,6 +188,7 @@ func (g *Generator) strikeFor(k int) (uint32, float64) {
 
 // runQuotes emits cmbp-1-style quote updates across the chain.
 func (g *Generator) runQuotes(ctx context.Context) {
+	defer g.wg.Done()
 	if g.cfg.QuotesPerSec <= 0 {
 		return
 	}
@@ -173,9 +202,9 @@ func (g *Generator) runQuotes(ctx context.Context) {
 		case <-g.stop:
 			return
 		case <-t.C:
-			k := g.rng.Intn(2*g.cfg.StrikeSteps+1) - g.cfg.StrikeSteps
+			k := g.randIntn(2*g.cfg.StrikeSteps+1) - g.cfg.StrikeSteps
 			side := feed.SideCall
-			if g.rng.Intn(2) == 0 {
+			if g.randIntn(2) == 0 {
 				side = feed.SidePut
 			}
 			strike, kPrice := g.strikeFor(k)
@@ -198,8 +227,8 @@ func (g *Generator) runQuotes(ctx context.Context) {
 				Side:       side,
 				Bid:        bid,
 				Ask:        ask,
-				BidSize:    uint32(50 + g.rng.Intn(500)),
-				AskSize:    uint32(50 + g.rng.Intn(500)),
+				BidSize:    uint32(50 + g.randIntn(500)),
+				AskSize:    uint32(50 + g.randIntn(500)),
 			}
 			g.send(tick)
 		}
@@ -209,6 +238,7 @@ func (g *Generator) runQuotes(ctx context.Context) {
 // runTrades emits trade prints. Aggressor side is implied by price vs
 // theoretical mid (downstream Lee-Ready will rediscover it from bid/ask).
 func (g *Generator) runTrades(ctx context.Context) {
+	defer g.wg.Done()
 	if g.cfg.TradesPerSec <= 0 {
 		return
 	}
@@ -223,7 +253,7 @@ func (g *Generator) runTrades(ctx context.Context) {
 			return
 		case <-t.C:
 			// Bias trades toward near-the-money strikes.
-			k := int(math.Round(g.rng.NormFloat64() * 8))
+			k := int(math.Round(g.randNorm() * 8))
 			if k > g.cfg.StrikeSteps {
 				k = g.cfg.StrikeSteps
 			}
@@ -231,7 +261,7 @@ func (g *Generator) runTrades(ctx context.Context) {
 				k = -g.cfg.StrikeSteps
 			}
 			side := feed.SideCall
-			if g.rng.Intn(2) == 0 {
+			if g.randIntn(2) == 0 {
 				side = feed.SidePut
 			}
 			strike, kPrice := g.strikeFor(k)
@@ -243,7 +273,7 @@ func (g *Generator) runTrades(ctx context.Context) {
 			spread := math.Max(0.05, theoMid*0.005)
 			// 60% of trades aggressed at ask (buy), 40% at bid (sell).
 			price := theoMid + spread/2 // default lift ask
-			if g.rng.Float64() < 0.4 {
+			if g.randFloat() < 0.4 {
 				price = theoMid - spread/2 // hit bid
 			}
 			tick := feed.Tick{
@@ -256,7 +286,7 @@ func (g *Generator) runTrades(ctx context.Context) {
 				Strike:     strike,
 				Side:       side,
 				Price:      price,
-				Size:       uint32(1 + g.rng.Intn(50)),
+				Size:       uint32(1 + g.randIntn(50)),
 			}
 			g.send(tick)
 		}
@@ -267,6 +297,7 @@ func (g *Generator) runTrades(ctx context.Context) {
 // contract code derived from current month + 6mo (typical 3rd Friday
 // quarterly).
 func (g *Generator) runBasis(ctx context.Context) {
+	defer g.wg.Done()
 	if g.cfg.BasisPerSec <= 0 {
 		return
 	}
@@ -286,7 +317,7 @@ func (g *Generator) runBasis(ctx context.Context) {
 			return
 		case <-t.C:
 			spot := g.Spot()
-			fut := spot + carry + g.rng.NormFloat64()*0.3
+			fut := spot + carry + g.randNorm()*0.3
 			tick := feed.Tick{
 				TsEvent:         uint64(time.Now().UnixNano()),
 				TsRecv:          uint64(time.Now().UnixNano()),
@@ -296,8 +327,8 @@ func (g *Generator) runBasis(ctx context.Context) {
 				FuturesContract: feed.EncodeFuturesContract(contract),
 				Bid:             fut - 0.25,
 				Ask:             fut + 0.25,
-				BidSize:         uint32(50 + g.rng.Intn(200)),
-				AskSize:         uint32(50 + g.rng.Intn(200)),
+				BidSize:         uint32(50 + g.randIntn(200)),
+				AskSize:         uint32(50 + g.randIntn(200)),
 			}
 			g.send(tick)
 		}
@@ -308,6 +339,7 @@ func (g *Generator) runBasis(ctx context.Context) {
 // strike, mimicking Databento's stat_type=9 (open_interest) message at
 // session open.
 func (g *Generator) emitOpenOI(ctx context.Context) {
+	defer g.wg.Done()
 	timer := time.NewTimer(200 * time.Millisecond)
 	defer timer.Stop()
 	select {
@@ -320,7 +352,7 @@ func (g *Generator) emitOpenOI(ctx context.Context) {
 	for k := -g.cfg.StrikeSteps; k <= g.cfg.StrikeSteps; k++ {
 		strike, _ := g.strikeFor(k)
 		for _, side := range []feed.Side{feed.SideCall, feed.SidePut} {
-			oi := uint32(500 + g.rng.Intn(5000))
+			oi := uint32(500 + g.randIntn(5000))
 			tick := feed.Tick{
 				TsEvent:      uint64(time.Now().UnixNano()),
 				TsRecv:       uint64(time.Now().UnixNano()),

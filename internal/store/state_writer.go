@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"flowgreeks/internal/dealer"
@@ -75,6 +76,12 @@ type StateRow struct {
 // StateWriter batches StateRow values and bulk-inserts via COPY FROM.
 // Mirrors ArchiveWriter (internal/store/archive.go) for ticks, sized
 // for the lower volume of state rows (~1 row/sec/symbol = ~7k/day).
+//
+// Lifecycle: NewStateWriter constructs (Run not yet started). Caller
+// invokes Run in a goroutine. Close cancels the closeCh so Run drains
+// + flushes + exits, then Close pool-closes. Calling Close before Run
+// is safe — Close pool-closes immediately and Run becomes a no-op when
+// the caller eventually invokes it (the channel is already closed).
 type StateWriter struct {
 	pool *pgxpool.Pool
 	log  *slog.Logger
@@ -82,11 +89,12 @@ type StateWriter struct {
 	flushInterval time.Duration
 	batchSize     int
 
-	mu     sync.Mutex
-	closed bool
-	in     chan StateRow
+	in      chan StateRow
+	closeCh chan struct{}
+	done    chan struct{}
 
-	wg sync.WaitGroup
+	running   atomic.Bool
+	closeOnce sync.Once
 }
 
 // StateWriterOpts tunes the writer.
@@ -123,6 +131,8 @@ func NewStateWriter(ctx context.Context, dsn string, log *slog.Logger, opts Stat
 		flushInterval: opts.FlushInterval,
 		batchSize:     opts.BatchSize,
 		in:            make(chan StateRow, opts.BufferCapacity),
+		closeCh:       make(chan struct{}),
+		done:          make(chan struct{}),
 	}, nil
 }
 
@@ -130,12 +140,11 @@ func NewStateWriter(ctx context.Context, dsn string, log *slog.Logger, opts Stat
 // buffer is saturated so the hot path never blocks. Caller bumps the
 // dropped counter and continues.
 func (w *StateWriter) Write(r StateRow) error {
-	w.mu.Lock()
-	if w.closed {
-		w.mu.Unlock()
+	select {
+	case <-w.closeCh:
 		return errors.New("state writer closed")
+	default:
 	}
-	w.mu.Unlock()
 	select {
 	case w.in <- r:
 		return nil
@@ -145,11 +154,18 @@ func (w *StateWriter) Write(r StateRow) error {
 	}
 }
 
-// Run drains the buffer until ctx is cancelled, flushing on size or
-// interval. Final flush before return.
+// Run drains the buffer until ctx is cancelled or Close is called.
+// Final flush before return uses a fresh deadline so the last batch
+// actually lands even when ctx is already cancelled.
+//
+// Only one Run goroutine may be active per StateWriter.
 func (w *StateWriter) Run(ctx context.Context) error {
-	w.wg.Add(1)
-	defer w.wg.Done()
+	if !w.running.CompareAndSwap(false, true) {
+		return errors.New("state writer: Run already started")
+	}
+	defer w.running.Store(false)
+	defer close(w.done)
+
 	t := time.NewTicker(w.flushInterval)
 	defer t.Stop()
 
@@ -158,7 +174,13 @@ func (w *StateWriter) Run(ctx context.Context) error {
 		if len(batch) == 0 {
 			return
 		}
-		if err := w.flush(ctx, batch); err != nil {
+		flushCtx := ctx
+		if ctx.Err() != nil {
+			var cancel context.CancelFunc
+			flushCtx, cancel = context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+		}
+		if err := w.flush(flushCtx, batch); err != nil {
 			w.log.Warn("state writer flush failed", "err", err, "rows", len(batch), "reason", reason)
 		} else {
 			w.log.Info("state writer flush", "rows", len(batch), "reason", reason)
@@ -166,19 +188,27 @@ func (w *StateWriter) Run(ctx context.Context) error {
 		batch = batch[:0]
 	}
 
+	drain := func() {
+		for {
+			select {
+			case r := <-w.in:
+				batch = append(batch, r)
+			default:
+				return
+			}
+		}
+	}
+
 	for {
 		select {
 		case <-ctx.Done():
-			// Drain anything left in the channel before returning.
-			for {
-				select {
-				case r := <-w.in:
-					batch = append(batch, r)
-				default:
-					flush("ctx_done_final")
-					return nil
-				}
-			}
+			drain()
+			flush("ctx_done_final")
+			return nil
+		case <-w.closeCh:
+			drain()
+			flush("close")
+			return nil
 		case r := <-w.in:
 			batch = append(batch, r)
 			if len(batch) >= w.batchSize {
@@ -190,14 +220,51 @@ func (w *StateWriter) Run(ctx context.Context) error {
 	}
 }
 
-// Close marks the writer closed; Run exits when ctx cancels.
+// Close performs a graceful shutdown: stops accepting writes, waits
+// for Run to drain + flush (or self-drains if Run was never invoked),
+// then closes the connection pool. Idempotent.
 func (w *StateWriter) Close() error {
-	w.mu.Lock()
-	w.closed = true
-	w.mu.Unlock()
-	w.wg.Wait()
-	w.pool.Close()
+	w.closeOnce.Do(func() {
+		close(w.closeCh)
+		select {
+		case <-w.done:
+			// Run observed closeCh and exited cleanly.
+		case <-time.After(2 * time.Second):
+			// Run was never started or didn't exit in time. Self-drain
+			// the buffer with a fresh deadline so the in-flight batch
+			// lands instead of being silently dropped.
+			w.selfDrain()
+		}
+		w.pool.Close()
+	})
 	return nil
+}
+
+// selfDrain handles the rare case where Close is called without Run
+// having been started, or where Run is wedged. Best-effort.
+func (w *StateWriter) selfDrain() {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	batch := make([]StateRow, 0, w.batchSize)
+	for {
+		select {
+		case r := <-w.in:
+			batch = append(batch, r)
+			if len(batch) >= w.batchSize {
+				if err := w.flush(ctx, batch); err != nil {
+					w.log.Warn("state writer self-drain flush failed", "err", err)
+				}
+				batch = batch[:0]
+			}
+		default:
+			if len(batch) > 0 {
+				if err := w.flush(ctx, batch); err != nil {
+					w.log.Warn("state writer self-drain final flush failed", "err", err)
+				}
+			}
+			return
+		}
+	}
 }
 
 func (w *StateWriter) flush(ctx context.Context, rows []StateRow) error {
