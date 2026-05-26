@@ -213,62 +213,77 @@ func healthHandler(w http.ResponseWriter, _ *http.Request) {
 // this returns 200. Using this instead of /health for k8s readinessProbe
 // avoids restart loops when Postgres is briefly slow.
 func readinessHandler(nc *nats.Conn, cfg *config.Config) http.HandlerFunc {
+	return readinessHandlerFor(
+		func() (bool, string) {
+			if nc != nil && nc.IsConnected() {
+				return true, ""
+			}
+			msg := "not connected"
+			if nc != nil {
+				if le := nc.LastError(); le != nil {
+					msg = le.Error()
+				} else {
+					msg = nc.Status().String()
+				}
+			}
+			return false, msg
+		},
+		func(ctx context.Context) (bool, string) {
+			pool, err := pgxpool.New(ctx, cfg.Postgres.DSN())
+			if err != nil {
+				return false, "pool: " + err.Error()
+			}
+			defer pool.Close()
+			if perr := pool.Ping(ctx); perr != nil {
+				return false, "ping: " + perr.Error()
+			}
+			return true, ""
+		},
+	)
+}
+
+// readinessHandlerFor takes the per-dep check funcs as plain closures so
+// the handler logic (status assembly + JSON shape + 503 decision) can be
+// unit-tested without a real NATS or Postgres.
+func readinessHandlerFor(natsCheck func() (bool, string),
+	postgresCheck func(context.Context) (bool, string)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		type depStatus struct {
 			OK    bool   `json:"ok"`
 			Error string `json:"error,omitempty"`
 		}
 		out := struct {
-			Status   string               `json:"status"`
-			Service  string               `json:"service"`
-			Deps     map[string]depStatus `json:"deps"`
+			Status  string               `json:"status"`
+			Service string               `json:"service"`
+			Deps    map[string]depStatus `json:"deps"`
 		}{
 			Service: "api",
 			Deps:    make(map[string]depStatus, 2),
 		}
 		allOK := true
 
-		// NATS: cheap — connection state is local.
-		if nc != nil && nc.IsConnected() {
+		if ok, msg := natsCheck(); ok {
 			out.Deps["nats"] = depStatus{OK: true}
 		} else {
 			allOK = false
-			msg := "not connected"
-			if nc != nil {
-				msg = nc.LastError().Error()
-				if msg == "" {
-					msg = nc.Status().String()
-				}
-			}
 			out.Deps["nats"] = depStatus{Error: msg}
 		}
 
-		// Postgres: open a short-lived pool to avoid coupling readiness to
-		// optional pools (replay, backtest, auth) that may legitimately
-		// be down. 2s budget total so the probe stays fast.
 		pingCtx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
 		defer cancel()
-		pool, err := pgxpool.New(pingCtx, cfg.Postgres.DSN())
-		if err != nil {
-			allOK = false
-			out.Deps["postgres"] = depStatus{Error: "pool: " + err.Error()}
+		if ok, msg := postgresCheck(pingCtx); ok {
+			out.Deps["postgres"] = depStatus{OK: true}
 		} else {
-			if perr := pool.Ping(pingCtx); perr != nil {
-				allOK = false
-				out.Deps["postgres"] = depStatus{Error: "ping: " + perr.Error()}
-			} else {
-				out.Deps["postgres"] = depStatus{OK: true}
-			}
-			pool.Close()
+			allOK = false
+			out.Deps["postgres"] = depStatus{Error: msg}
 		}
 
+		w.Header().Set("Content-Type", "application/json")
 		if allOK {
 			out.Status = "ready"
-			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusOK)
 		} else {
 			out.Status = "not_ready"
-			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusServiceUnavailable)
 		}
 		_ = json.NewEncoder(w).Encode(out)
