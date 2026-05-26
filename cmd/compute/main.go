@@ -236,6 +236,11 @@ func main() {
 func handleTick(p *Pipeline, basis *dealer.BasisTracker, t feed.Tick,
 	log interface{ Warn(string, ...any) }) {
 
+	ticksProcessedTotal.WithLabelValues(
+		computeSymLabel(uint8(p.symbol)),
+		tickTypeLabel(t.IsFuture(), uint8(t.TickType)),
+	).Inc()
+
 	// Futures path: feed basis tracker only.
 	if t.IsFuture() {
 		basis.UpdateFuture(t)
@@ -276,10 +281,13 @@ func handleTick(p *Pipeline, basis *dealer.BasisTracker, t feed.Tick,
 		p.ivMu.RUnlock()
 
 		res := greeks.ImpliedVol(mid, spot, strike, years, defaultRate, defaultYield, t.Side, cfg)
+		ivSolverAttemptsTotal.Inc()
 		if res.Converged {
 			p.ivMu.Lock()
 			p.ivCache[k] = res.IV
 			p.ivMu.Unlock()
+		} else {
+			ivSolverFailuresTotal.Inc()
 		}
 
 	case feed.TickTypeTrade:
@@ -399,6 +407,8 @@ func runAggregator(ctx context.Context,
 			return
 		case <-ticker.C:
 			iter++
+			aggregatorIterations.Inc()
+			passStart := time.Now()
 			now := time.Now().UTC()
 			for sym, p := range pipes {
 				snap := basis.Snapshot(sym)
@@ -502,6 +512,12 @@ func runAggregator(ctx context.Context,
 					"iterations", iter,
 					"spx_strikes", len(pipes[feed.SymbolSPX].ivCache),
 					"ndx_strikes", len(pipes[feed.SymbolNDX].ivCache))
+			}
+			aggregatorDuration.Observe(time.Since(passStart).Seconds())
+			for sym, p := range pipes {
+				p.ivMu.RLock()
+				aggregatorActiveStrikes.WithLabelValues(computeSymLabel(uint8(sym))).Set(float64(len(p.ivCache)))
+				p.ivMu.RUnlock()
 			}
 		}
 	}
