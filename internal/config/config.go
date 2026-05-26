@@ -9,6 +9,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // Config is the fully-typed runtime configuration for any FlowGreeks binary.
@@ -39,11 +40,39 @@ type PostgresConfig struct {
 	User     string
 	Password string
 	Database string
+
+	// Pool tuning. Defaults match pgx's own defaults but are exposed
+	// per-binary via env so api / ingest / compute can right-size
+	// independently. Empty string = pgx default.
+	MaxConns        int32         // POSTGRES_MAX_CONNS
+	MinConns        int32         // POSTGRES_MIN_CONNS
+	MaxConnLifetime time.Duration // POSTGRES_MAX_CONN_LIFETIME (e.g. "1h")
+	MaxConnIdleTime time.Duration // POSTGRES_MAX_CONN_IDLE_TIME (e.g. "30m")
 }
 
 func (p PostgresConfig) DSN() string {
-	return fmt.Sprintf("postgres://%s:%s@%s:%d/%s?sslmode=disable",
+	dsn := fmt.Sprintf("postgres://%s:%s@%s:%d/%s?sslmode=disable",
 		p.User, p.Password, p.Host, p.Port, p.Database)
+	// pgxpool reads pool tuning from these query params when present,
+	// so we encode them into the DSN. Empty values are skipped so the
+	// pgx defaults apply.
+	parts := []string{}
+	if p.MaxConns > 0 {
+		parts = append(parts, fmt.Sprintf("pool_max_conns=%d", p.MaxConns))
+	}
+	if p.MinConns > 0 {
+		parts = append(parts, fmt.Sprintf("pool_min_conns=%d", p.MinConns))
+	}
+	if p.MaxConnLifetime > 0 {
+		parts = append(parts, fmt.Sprintf("pool_max_conn_lifetime=%s", p.MaxConnLifetime.String()))
+	}
+	if p.MaxConnIdleTime > 0 {
+		parts = append(parts, fmt.Sprintf("pool_max_conn_idle_time=%s", p.MaxConnIdleTime.String()))
+	}
+	if len(parts) > 0 {
+		dsn += "&" + strings.Join(parts, "&")
+	}
+	return dsn
 }
 
 type RedisConfig struct {
@@ -111,6 +140,35 @@ func Load() (*Config, error) {
 		return nil, fmt.Errorf("invalid POSTGRES_PORT: %w", err)
 	}
 	c.Postgres.Port = pgPort
+
+	if v := os.Getenv("POSTGRES_MAX_CONNS"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 1 {
+			return nil, fmt.Errorf("invalid POSTGRES_MAX_CONNS: %s", v)
+		}
+		c.Postgres.MaxConns = int32(n)
+	}
+	if v := os.Getenv("POSTGRES_MIN_CONNS"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 0 {
+			return nil, fmt.Errorf("invalid POSTGRES_MIN_CONNS: %s", v)
+		}
+		c.Postgres.MinConns = int32(n)
+	}
+	if v := os.Getenv("POSTGRES_MAX_CONN_LIFETIME"); v != "" {
+		d, err := time.ParseDuration(v)
+		if err != nil {
+			return nil, fmt.Errorf("invalid POSTGRES_MAX_CONN_LIFETIME: %w", err)
+		}
+		c.Postgres.MaxConnLifetime = d
+	}
+	if v := os.Getenv("POSTGRES_MAX_CONN_IDLE_TIME"); v != "" {
+		d, err := time.ParseDuration(v)
+		if err != nil {
+			return nil, fmt.Errorf("invalid POSTGRES_MAX_CONN_IDLE_TIME: %w", err)
+		}
+		c.Postgres.MaxConnIdleTime = d
+	}
 
 	redisPort, err := strconv.Atoi(getEnv("REDIS_PORT", "6379"))
 	if err != nil {
