@@ -40,7 +40,9 @@ func (e *Engine) AddRule(r Rule) {
 	e.mu.Lock()
 	rr := r
 	e.rules[r.ID] = &rr
+	count := len(e.rules)
 	e.mu.Unlock()
+	rulesGauge.Set(float64(count))
 }
 
 // RemoveRule deletes a rule. Returns false if it was not present.
@@ -51,6 +53,7 @@ func (e *Engine) RemoveRule(id string) bool {
 		return false
 	}
 	delete(e.rules, id)
+	rulesGauge.Set(float64(len(e.rules)))
 	return true
 }
 
@@ -101,6 +104,7 @@ func (e *Engine) OnSnapshot(s Snapshot) {
 		if r.Symbol != s.Symbol {
 			continue
 		}
+		evaluationsTotal.Inc()
 		fired, text, refs := evaluate(r, s)
 		if !fired {
 			continue
@@ -109,10 +113,13 @@ func (e *Engine) OnSnapshot(s Snapshot) {
 		e.mu.Lock()
 		if !r.lastFiredAt.IsZero() && now.Sub(r.lastFiredAt) < r.Cooldown {
 			e.mu.Unlock()
+			cooldownSuppressedTotal.WithLabelValues(string(r.Kind)).Inc()
 			continue
 		}
 		r.lastFiredAt = now
 		e.mu.Unlock()
+
+		firedTotal.WithLabelValues(string(r.Kind)).Inc()
 
 		t := Trigger{
 			RuleID: r.ID, UserID: r.UserID,
@@ -127,16 +134,23 @@ func (e *Engine) OnSnapshot(s Snapshot) {
 func (e *Engine) dispatch(r *Rule, t Trigger) {
 	e.sinksMu.RLock()
 	defer e.sinksMu.RUnlock()
+	deliver := func(id string, s Sink) {
+		if err := s.Deliver(t); err != nil {
+			deliveryErrorsTotal.WithLabelValues(id).Inc()
+			return
+		}
+		deliveriesTotal.WithLabelValues(id).Inc()
+	}
 	if len(r.Sinks) == 0 {
 		// Default fan-out: deliver to every registered sink.
-		for _, s := range e.sinks {
-			_ = s.Deliver(t)
+		for id, s := range e.sinks {
+			deliver(id, s)
 		}
 		return
 	}
 	for _, id := range r.Sinks {
 		if s, ok := e.sinks[id]; ok {
-			_ = s.Deliver(t)
+			deliver(id, s)
 		}
 	}
 }
