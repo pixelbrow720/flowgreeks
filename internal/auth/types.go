@@ -1,11 +1,11 @@
 // Package auth implements user accounts, password hashing, and JWT
-// session tokens for FlowGreeks. M6 layer; M5 frontend will pick this
-// up once frontend integration starts.
+// session tokens for FlowGreeks.
 //
-// Session model: stateless JWT (HS256) carrying user id + tier + exp.
-// Tokens are issued on POST /auth/login (or /auth/signup) and verified
-// by the AuthMiddleware on protected routes. No refresh-token flow in
-// v1 — tokens are 7-day TTL, frontend re-logs in on expiry.
+// Session model: short-lived access JWT (1h) + long-lived refresh
+// token (30d). Access tokens are HS256-signed and stateless. Refresh
+// tokens are stored as SHA-256 digests in `refresh_tokens` and
+// rotated on each use, so a leaked refresh token is invalidated as
+// soon as the legitimate client refreshes.
 //
 // Password storage: bcrypt cost 10 (Go default for /x/crypto/bcrypt).
 package auth
@@ -53,10 +53,12 @@ type User struct {
 
 // Errors surfaced to handlers.
 var (
-	ErrUserNotFound      = errors.New("auth: user not found")
-	ErrInvalidCredentials = errors.New("auth: invalid credentials")
-	ErrEmailTaken        = errors.New("auth: email already registered")
-	ErrPasswordTooShort  = errors.New("auth: password must be at least 8 characters")
-	ErrInvalidEmail      = errors.New("auth: invalid email")
-	ErrInvalidToken      = errors.New("auth: invalid or expired token")
+	ErrUserNotFound         = errors.New("auth: user not found")
+	ErrInvalidCredentials   = errors.New("auth: invalid credentials")
+	ErrEmailTaken           = errors.New("auth: email already registered")
+	ErrPasswordTooShort     = errors.New("auth: password must be at least 8 characters")
+	ErrInvalidEmail         = errors.New("auth: invalid email")
+	ErrInvalidToken         = errors.New("auth: invalid or expired token")
+	ErrRefreshTokenNotFound = errors.New("auth: refresh token not found")
+	ErrRefreshTokenInactive = errors.New("auth: refresh token revoked or expired")
 )

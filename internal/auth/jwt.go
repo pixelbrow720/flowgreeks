@@ -1,6 +1,8 @@
 package auth
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"strings"
 	"time"
@@ -8,8 +10,17 @@ import (
 	"github.com/golang-jwt/jwt/v5"
 )
 
-// TokenTTL is the lifetime of a freshly-issued session token.
-const TokenTTL = 7 * 24 * time.Hour
+// AccessTokenTTL is the lifetime of an access JWT. Short on purpose —
+// rotation is handled by the refresh token flow (POST /auth/refresh).
+const AccessTokenTTL = 1 * time.Hour
+
+// RefreshTokenTTL is how long a refresh token stays valid before the
+// user has to log in fresh.
+const RefreshTokenTTL = 30 * 24 * time.Hour
+
+// TokenTTL is kept as an alias for backwards compat. New code should
+// reference AccessTokenTTL or RefreshTokenTTL explicitly.
+const TokenTTL = AccessTokenTTL
 
 // Claims carries the user identity and tier in the JWT payload.
 type Claims struct {
@@ -33,15 +44,22 @@ func NewIssuer(secret string) *Issuer {
 	return &Issuer{Secret: []byte(secret)}
 }
 
-// Issue mints a new token for a user. now is injectable for testing.
+// Issue mints a new access token for a user. now is injectable for testing.
+// Each call gets a fresh random jti so rapid back-to-back issues — e.g.
+// login → refresh in the same second — produce distinct tokens.
 func (i *Issuer) Issue(u User, now time.Time) (string, error) {
+	var jtiBytes [8]byte
+	if _, err := rand.Read(jtiBytes[:]); err != nil {
+		return "", err
+	}
 	claims := Claims{
 		UserID: u.ID,
 		Tier:   u.Tier,
 		RegisteredClaims: jwt.RegisteredClaims{
+			ID:        hex.EncodeToString(jtiBytes[:]),
 			Subject:   strNum(u.ID),
 			IssuedAt:  jwt.NewNumericDate(now),
-			ExpiresAt: jwt.NewNumericDate(now.Add(TokenTTL)),
+			ExpiresAt: jwt.NewNumericDate(now.Add(AccessTokenTTL)),
 			Issuer:    "flowgreeks",
 		},
 	}

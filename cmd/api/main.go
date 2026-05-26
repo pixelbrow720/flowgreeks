@@ -319,6 +319,7 @@ func setupAuth(ctx context.Context, cfg *config.Config, log *slog.Logger, r chi.
 	}()
 	issuer := auth.NewIssuer(cfg.Auth.JWTSecret)
 	store := auth.NewPgStore(pool)
+	refreshStore := auth.NewPgRefreshTokenStore(pool)
 	// Per-IP rate limit: 5 burst, refilled at 1 token / 12s. Keeps
 	// /signup and /login resilient to brute force without affecting
 	// legitimate one-off use.
@@ -327,10 +328,15 @@ func setupAuth(ctx context.Context, cfg *config.Config, log *slog.Logger, r chi.
 		<-ctx.Done()
 		limiter.Close()
 	}()
-	h := &auth.Handlers{Store: store, Issuer: issuer, Limiter: limiter}
+	h := &auth.Handlers{Store: store, RefreshStore: refreshStore, Issuer: issuer, Limiter: limiter}
 	h.Mount(r)
 	r.With(auth.Middleware(issuer)).Get("/auth/me", h.MeHandler())
-	log.Info("auth wired", "enabled_gate", cfg.Auth.Enabled, "rate_limit", "5/burst, 1/12s")
+	log.Info("auth wired",
+		"enabled_gate", cfg.Auth.Enabled,
+		"rate_limit", "5/burst, 1/12s",
+		"access_ttl", auth.AccessTokenTTL.String(),
+		"refresh_ttl", auth.RefreshTokenTTL.String(),
+	)
 	return pool, issuer
 }
 

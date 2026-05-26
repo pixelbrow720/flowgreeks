@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
@@ -9,12 +10,13 @@ import (
 	"time"
 )
 
-// Handlers wires login + signup + me on the api router.
+// Handlers wires login + signup + me + refresh + logout on the api router.
 type Handlers struct {
-	Store   Store
-	Issuer  *Issuer
-	Limiter *RateLimiter // optional; nil = no rate limit
-	Now     func() time.Time // injectable for tests; defaults to time.Now
+	Store        Store
+	RefreshStore RefreshTokenStore // optional; nil = refresh flow disabled
+	Issuer       *Issuer
+	Limiter      *RateLimiter // optional; nil = no rate limit
+	Now          func() time.Time // injectable for tests; defaults to time.Now
 }
 
 // Mount registers the auth REST surface on r. The middleware lives
@@ -27,6 +29,8 @@ type RouterLike interface {
 func (h *Handlers) Mount(r RouterLike) {
 	r.Post("/auth/signup", h.rateLimited(h.signup))
 	r.Post("/auth/login", h.rateLimited(h.login))
+	r.Post("/auth/refresh", h.refresh)
+	r.Post("/auth/logout", h.logout)
 	// /auth/me is mounted separately by the api wiring because it
 	// needs to live behind the JWT middleware.
 }
@@ -54,8 +58,14 @@ type credentials struct {
 }
 
 type sessionResp struct {
-	Token string `json:"token"`
-	User  userOut `json:"user"`
+	Token        string  `json:"token"`
+	RefreshToken string  `json:"refresh_token,omitempty"`
+	ExpiresIn    int     `json:"expires_in"` // access token lifetime in seconds
+	User         userOut `json:"user"`
+}
+
+type refreshReq struct {
+	RefreshToken string `json:"refresh_token"`
 }
 
 type userOut struct {
@@ -97,7 +107,7 @@ func (h *Handlers) signup(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	h.respondWithToken(w, u)
+	h.respondWithToken(w, r, u)
 }
 
 func (h *Handlers) login(w http.ResponseWriter, r *http.Request) {
@@ -125,7 +135,7 @@ func (h *Handlers) login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = h.Store.TouchLastLogin(ctx, u.ID)
-	h.respondWithToken(w, u)
+	h.respondWithToken(w, r, u)
 }
 
 func (h *Handlers) me(w http.ResponseWriter, r *http.Request) {
@@ -145,21 +155,130 @@ func (h *Handlers) me(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(userOut{ID: u.ID, Email: u.Email, Tier: u.Tier.String()})
 }
 
-func (h *Handlers) respondWithToken(w http.ResponseWriter, u User) {
+func (h *Handlers) respondWithToken(w http.ResponseWriter, r *http.Request, u User) {
 	now := time.Now()
 	if h.Now != nil {
 		now = h.Now()
 	}
-	token, err := h.Issuer.Issue(u, now)
+	access, err := h.Issuer.Issue(u, now)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "token: "+err.Error())
 		return
 	}
+	resp := sessionResp{
+		Token:     access,
+		ExpiresIn: int(AccessTokenTTL.Seconds()),
+		User:      userOut{ID: u.ID, Email: u.Email, Tier: u.Tier.String()},
+	}
+	if h.RefreshStore != nil {
+		secret, err := generateRefreshSecret()
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "refresh secret: "+err.Error())
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), LookupTimeout)
+		defer cancel()
+		if _, err := h.RefreshStore.Create(ctx, u.ID, hashRefreshSecret(secret), now.Add(RefreshTokenTTL)); err != nil {
+			writeErr(w, http.StatusInternalServerError, "refresh persist: "+err.Error())
+			return
+		}
+		resp.RefreshToken = secret
+	}
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(sessionResp{
-		Token: token,
-		User:  userOut{ID: u.ID, Email: u.Email, Tier: u.Tier.String()},
-	})
+	_ = json.NewEncoder(w).Encode(resp)
+}
+
+// refresh exchanges a refresh token for a fresh access token + a NEW
+// refresh token. The presented refresh token is revoked atomically so a
+// stolen token cannot be used twice — a clean rotation defeats replay.
+//
+// On rotation failure (token unknown / revoked / expired) we 401, never
+// 200, so a leaked token can't degrade silently.
+func (h *Handlers) refresh(w http.ResponseWriter, r *http.Request) {
+	if h.RefreshStore == nil {
+		writeErr(w, http.StatusNotImplemented, "refresh disabled: no store configured")
+		return
+	}
+	body, err := io.ReadAll(io.LimitReader(r.Body, 4096))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "read body: "+err.Error())
+		return
+	}
+	defer r.Body.Close()
+	var req refreshReq
+	if err := json.Unmarshal(body, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, "decode: "+err.Error())
+		return
+	}
+	if strings.TrimSpace(req.RefreshToken) == "" {
+		writeErr(w, http.StatusBadRequest, "refresh_token required")
+		return
+	}
+	now := time.Now()
+	if h.Now != nil {
+		now = h.Now()
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), LookupTimeout)
+	defer cancel()
+	rec, err := h.RefreshStore.Lookup(ctx, hashRefreshSecret(req.RefreshToken))
+	if err != nil {
+		writeErr(w, http.StatusUnauthorized, ErrInvalidToken.Error())
+		return
+	}
+	if !rec.IsActive(now) {
+		writeErr(w, http.StatusUnauthorized, ErrRefreshTokenInactive.Error())
+		return
+	}
+	// Atomically rotate: revoke the presented token, then issue new pair.
+	if err := h.RefreshStore.Revoke(ctx, rec.ID); err != nil {
+		writeErr(w, http.StatusInternalServerError, "revoke: "+err.Error())
+		return
+	}
+	u, err := h.Store.GetUserByID(ctx, rec.UserID)
+	if err != nil {
+		writeErr(w, http.StatusUnauthorized, "user not found")
+		return
+	}
+	h.respondWithToken(w, r, u)
+}
+
+// logout revokes the presented refresh token. The access token, being
+// stateless, will continue to work until its 1h TTL — clients should
+// drop it from local state immediately. For full session kill on a
+// stolen device, use POST /auth/logout-all (TODO when frontend lands).
+func (h *Handlers) logout(w http.ResponseWriter, r *http.Request) {
+	if h.RefreshStore == nil {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	body, err := io.ReadAll(io.LimitReader(r.Body, 4096))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "read body: "+err.Error())
+		return
+	}
+	defer r.Body.Close()
+	// Idempotent — empty body still succeeds so frontend logout
+	// flow doesn't error on "already logged out".
+	if len(bytes.TrimSpace(body)) == 0 {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	var req refreshReq
+	if err := json.Unmarshal(body, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, "decode: "+err.Error())
+		return
+	}
+	if strings.TrimSpace(req.RefreshToken) == "" {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), LookupTimeout)
+	defer cancel()
+	rec, err := h.RefreshStore.Lookup(ctx, hashRefreshSecret(req.RefreshToken))
+	if err == nil {
+		_ = h.RefreshStore.Revoke(ctx, rec.ID)
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func looksLikeEmail(e string) bool {
