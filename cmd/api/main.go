@@ -107,9 +107,11 @@ func main() {
 	r.Use(traceMiddleware)
 	r.Use(requestLogger(log))
 	r.Use(corsMiddleware(cfg.API.CORSOrigins))
+	r.Use(api.BodyLimit)
 	r.Use(api.MetricsMiddleware)
 
 	r.Get("/health", healthHandler)
+	r.Get("/health/live", healthHandler)
 	var draining atomic.Bool
 	r.Get("/health/ready", readinessHandler(nc, cfg, &draining))
 	r.Method(http.MethodGet, "/metrics", promhttp.Handler())
@@ -172,7 +174,7 @@ func main() {
 	// or the publisher fails to construct, the rest of the api stays
 	// up; only /ws/replay returns 503.
 	if mgr := setupReplayManager(rootCtx, cfg, log, sharedPool); mgr != nil {
-		rh := &replay.WSHandler{Manager: mgr, Log: log}
+		rh := &replay.WSHandler{Manager: mgr, Log: log, Origins: cfg.API.CORSOrigins}
 		r.Method(http.MethodGet, "/ws/replay/*", rh)
 		log.Info("replay manager ready")
 	} else {

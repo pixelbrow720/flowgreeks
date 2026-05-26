@@ -38,9 +38,13 @@ import (
 //
 // Multiple WS clients per session are supported — each attaches its
 // own status subscription.
+//
+// Origins must be set explicitly. Empty list means same-origin only —
+// matches the /ws/live default-deny posture.
 type WSHandler struct {
 	Manager *Manager
 	Log     *slog.Logger
+	Origins []string
 }
 
 // WSEvent is the wire envelope.
@@ -56,6 +60,11 @@ type WSControl struct {
 	Action string  `json:"action"`
 	Speed  float64 `json:"speed,omitempty"`
 }
+
+// replayMaxInboundBytes caps a single client → server payload. The
+// only inbound shape is a small control JSON; anything beyond ~1KiB
+// is malformed or hostile.
+const replayMaxInboundBytes = 1024
 
 // IDFromPath returns the session id segment from a request path of
 // shape /ws/replay/{id}. Empty when no segment is present.
@@ -80,12 +89,13 @@ func (h *WSHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	c, err := websocket.Accept(w, r, &websocket.AcceptOptions{
-		InsecureSkipVerify: true,
+		OriginPatterns: h.Origins,
 	})
 	if err != nil {
 		h.Log.Warn("ws accept failed", "err", err, "session", id)
 		return
 	}
+	c.SetReadLimit(replayMaxInboundBytes)
 	defer c.CloseNow()
 
 	ctx, cancel := context.WithCancel(r.Context())

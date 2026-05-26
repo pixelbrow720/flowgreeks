@@ -88,12 +88,14 @@ func (h *Handlers) signup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !looksLikeEmail(c.Email) {
+		recordSignup("fail")
 		h.audit(r, AuditSignupFail, 0, c.Email, "invalid email")
 		writeErr(w, http.StatusBadRequest, ErrInvalidEmail.Error())
 		return
 	}
 	hash, err := HashPassword(c.Password)
 	if err != nil {
+		recordSignup("fail")
 		h.audit(r, AuditSignupFail, 0, c.Email, "password too short")
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
@@ -104,14 +106,17 @@ func (h *Handlers) signup(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		switch err {
 		case ErrEmailTaken:
+			recordSignup("fail")
 			h.audit(r, AuditSignupFail, 0, c.Email, "email taken")
 			writeErr(w, http.StatusConflict, err.Error())
 		default:
+			recordSignup("fail")
 			h.audit(r, AuditSignupFail, 0, c.Email, err.Error())
 			writeErr(w, http.StatusInternalServerError, err.Error())
 		}
 		return
 	}
+	recordSignup("ok")
 	h.audit(r, AuditSignupOK, u.ID, u.Email, "")
 	h.respondWithToken(w, r, u, 0)
 }
@@ -134,6 +139,7 @@ func (h *Handlers) login(w http.ResponseWriter, r *http.Request) {
 	u, err := h.Store.GetUserByEmail(ctx, c.Email)
 	if err != nil {
 		// Constant-time-ish: 401 even when user not found.
+		recordLogin("fail")
 		h.audit(r, AuditLoginFail, 0, c.Email, "unknown user")
 		writeErr(w, http.StatusUnauthorized, ErrInvalidCredentials.Error())
 		return
@@ -148,6 +154,7 @@ func (h *Handlers) login(w http.ResponseWriter, r *http.Request) {
 			retry = time.Second
 		}
 		w.Header().Set("Retry-After", strNum(int64(retry.Seconds())))
+		recordLogin("locked")
 		h.audit(r, AuditLoginLockedOut, u.ID, u.Email, "locked until "+u.LockedUntil.Format(time.RFC3339))
 		writeErr(w, http.StatusTooManyRequests, ErrAccountLocked.Error())
 		return
@@ -157,15 +164,18 @@ func (h *Handlers) login(w http.ResponseWriter, r *http.Request) {
 		detail := "bad password"
 		if lockedUntil != nil && lockedUntil.After(now) && count >= LockoutThreshold {
 			detail = "bad password; account locked until " + lockedUntil.Format(time.RFC3339)
+			recordLockoutTrip()
 			h.audit(r, AuditLoginLockedTrip, u.ID, u.Email, detail)
 		} else {
 			h.audit(r, AuditLoginFail, u.ID, u.Email, detail)
 		}
+		recordLogin("fail")
 		writeErr(w, http.StatusUnauthorized, ErrInvalidCredentials.Error())
 		return
 	}
 	_ = h.Store.RecordLoginSuccess(ctx, u.ID)
 	_ = h.Store.TouchLastLogin(ctx, u.ID)
+	recordLogin("ok")
 	h.audit(r, AuditLoginOK, u.ID, u.Email, "")
 	h.respondWithToken(w, r, u, 0)
 }
@@ -275,10 +285,12 @@ func (h *Handlers) refresh(w http.ResponseWriter, r *http.Request) {
 			if rec.FamilyID != 0 {
 				_ = h.RefreshStore.RevokeFamily(ctx, rec.FamilyID)
 			}
+			recordRefresh("reuse_detected")
 			h.audit(r, AuditRefreshReuseDetected, rec.UserID, "",
 				"family revoked: id="+strNum(rec.FamilyID))
 			writeErr(w, http.StatusUnauthorized, ErrRefreshTokenInactive.Error())
 		default:
+			recordRefresh("fail")
 			h.audit(r, AuditRefreshFail, 0, "", err.Error())
 			writeErr(w, http.StatusUnauthorized, ErrInvalidToken.Error())
 		}
@@ -286,10 +298,12 @@ func (h *Handlers) refresh(w http.ResponseWriter, r *http.Request) {
 	}
 	u, err := h.Store.GetUserByID(ctx, rec.UserID)
 	if err != nil {
+		recordRefresh("fail")
 		h.audit(r, AuditRefreshFail, rec.UserID, "", "user gone")
 		writeErr(w, http.StatusUnauthorized, "user not found")
 		return
 	}
+	recordRefresh("ok")
 	h.audit(r, AuditRefreshOK, u.ID, u.Email, "")
 	h.respondWithToken(w, r, u, rec.FamilyID)
 }
@@ -331,6 +345,7 @@ func (h *Handlers) logout(w http.ResponseWriter, r *http.Request) {
 		_ = h.RefreshStore.Revoke(ctx, rec.ID)
 		h.audit(r, AuditLogout, rec.UserID, "", "")
 	}
+	recordLogout()
 	w.WriteHeader(http.StatusNoContent)
 }
 

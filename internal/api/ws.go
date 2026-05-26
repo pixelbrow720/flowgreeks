@@ -49,6 +49,12 @@ type LiveHandler struct {
 	Origins []string
 }
 
+// maxInboundMessageBytes caps a single client → server payload. The
+// only inbound shape we accept is a small subscribe/unsubscribe JSON;
+// anything beyond ~4KiB is either a malformed client or an attempt to
+// pin server memory. The connection is killed on overflow.
+const maxInboundMessageBytes = 4096
+
 // ServeHTTP upgrades the connection and runs the read+write loops.
 func (h *LiveHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	acceptOpts := &websocket.AcceptOptions{
@@ -62,6 +68,7 @@ func (h *LiveHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.Log.Warn("ws accept failed", "err", err, "origin", r.Header.Get("Origin"))
 		return
 	}
+	c.SetReadLimit(maxInboundMessageBytes)
 	defer c.CloseNow()
 
 	ctx, cancel := context.WithCancel(r.Context())
