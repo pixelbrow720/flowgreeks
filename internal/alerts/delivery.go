@@ -8,7 +8,15 @@ import (
 	"net/http"
 	"sync"
 	"time"
+
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promauto"
 )
+
+var webhookAsyncErrors = promauto.NewCounter(prometheus.CounterOpts{
+	Name: "flowgreeks_alerts_webhook_async_errors_total",
+	Help: "Webhook deliveries that failed in the background (Deliver returned nil but the POST errored).",
+})
 
 // Sink is the delivery contract. Implementations must be non-blocking
 // or self-bound — Engine.dispatch holds an RLock while calling.
@@ -17,7 +25,9 @@ type Sink interface {
 }
 
 // WebhookSink POSTs each Trigger to the configured URL. Failures are
-// silent at the sink boundary; caller can wrap with retry logic later.
+// surfaced via flowgreeks_alerts_webhook_async_errors_total since
+// delivery is async (so a slow endpoint can't block the engine's
+// hot path).
 type WebhookSink struct {
 	URL    string
 	Client *http.Client
@@ -34,25 +44,34 @@ func NewWebhookSink(url string) *WebhookSink {
 }
 
 // Deliver fires the webhook in a goroutine so a slow endpoint can't
-// block the engine's hot path.
+// block the engine's hot path. Returns nil even on async failure;
+// background errors bump webhookAsyncErrors so operators still see them.
 func (w *WebhookSink) Deliver(t Trigger) error {
 	go func() {
 		body, err := json.Marshal(t)
 		if err != nil {
+			webhookAsyncErrors.Inc()
 			return
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, w.URL, bytes.NewReader(body))
 		if err != nil {
+			webhookAsyncErrors.Inc()
 			return
 		}
 		req.Header.Set("Content-Type", "application/json")
 		resp, err := w.Client.Do(req)
 		if err != nil {
+			webhookAsyncErrors.Inc()
 			return
 		}
 		_ = resp.Body.Close()
+		// Treat 4xx/5xx as failures — a 200/204 endpoint is the only
+		// success signal we have without consuming the body.
+		if resp.StatusCode >= 400 {
+			webhookAsyncErrors.Inc()
+		}
 	}()
 	return nil
 }
