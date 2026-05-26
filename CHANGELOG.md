@@ -46,8 +46,14 @@ All notable changes are recorded here in reverse chronological order. Format ins
 - **Prometheus alert rules** (`deploy/prometheus/flowgreeks.rules.yml`) — 9 rules across pipeline-liveness, backpressure, http, quote-quality
 - **Replay manager + session metrics** — sessions active gauge, created / rejected / finished counters, ticks published, publish errors
 - **Alerts engine metrics** — rules gauge, evaluations, fired by kind, cooldown-suppressed by kind, deliveries + delivery errors by sink
+- **Webhook async error metric** (`flowgreeks_alerts_webhook_async_errors_total`) — surfaces background POST failures the engine couldn't see (marshal / build / transport / 4xx-5xx)
+- **Ingest dispatch metrics** — published total by tick_type, publish errors, feed adapter errors
+- **Prometheus + Grafana wiring in compose** — `obs` profile (also auto-on for `app` and `demo`); scrape config covers api/ingest/compute; Grafana auto-provisions Prometheus DS + dashboard JSON; bound on host port 3001
+- **End-to-end smoke test** (`scripts/smoke/e2e`) — walks /health, /health/ready, /metrics, snapshot/levels/simulate, /ws/live; exits non-zero on any failure for CI gating
+- **OpenAPI spec updates** — `/health/ready` + `/metrics` documented with `ReadinessResponse` schema
+- **JWT secret generator** (`scripts/jwt_secret`) — crypto/rand 32-byte hex output to satisfy production guard
 - **README quickstart** — three on-ramps (demo / app / local-dev) with curl examples + production checklist + repo layout map
-- **Makefile helpers** — `demo-up`, `demo-down`, `synth-state`, `ws-stress`, `backfill-plan`, `jetstream-setup`
+- **Makefile helpers** — `demo-up`, `demo-down`, `synth-state`, `ws-stress`, `backfill-plan`, `jetstream-setup`, `smoke-e2e`
 
 ### Hot-path benchmarks (zero-alloc)
 
