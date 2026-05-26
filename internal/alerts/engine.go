@@ -2,6 +2,7 @@ package alerts
 
 import (
 	"fmt"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -100,15 +101,7 @@ func (e *Engine) ListRulesPage(userID string, offset, limit int) (rules []Rule, 
 }
 
 func sortRulesByID(rules []Rule) {
-	// stdlib sort.Slice would also work; this avoids the import for a
-	// short list and is plenty fast for the realistic rule count.
-	for i := 1; i < len(rules); i++ {
-		j := i
-		for j > 0 && rules[j-1].ID > rules[j].ID {
-			rules[j-1], rules[j] = rules[j], rules[j-1]
-			j--
-		}
-	}
+	sort.Slice(rules, func(i, j int) bool { return rules[i].ID < rules[j].ID })
 }
 
 // AddSink registers a delivery target by id.
@@ -121,10 +114,17 @@ func (e *Engine) AddSink(id string, s Sink) {
 // OnSnapshot evaluates every enabled rule against the snapshot and
 // delivers any triggers. Caller is expected to invoke this once per
 // state.<sym>.gex message arrival.
+//
+// Time fallback: TsNs == 0 means the publisher didn't stamp it, in
+// which case we use wall clock. Note that time.Unix(0, 0).IsZero() is
+// FALSE — the epoch is 1970-01-01, not Go's zero time — so the check
+// has to be on TsNs directly.
 func (e *Engine) OnSnapshot(s Snapshot) {
-	now := time.Unix(0, int64(s.TsNs)).UTC()
-	if now.IsZero() {
+	var now time.Time
+	if s.TsNs == 0 {
 		now = time.Now().UTC()
+	} else {
+		now = time.Unix(0, int64(s.TsNs)).UTC()
 	}
 
 	// Snapshot the rule set so we can evaluate without holding the

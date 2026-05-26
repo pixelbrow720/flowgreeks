@@ -1,6 +1,7 @@
 package backtest
 
 import (
+	"math"
 	"strings"
 
 	"flowgreeks/internal/alerts"
@@ -10,24 +11,44 @@ import (
 // trigger-construction overhead. Kept here so the backtest package can
 // reuse a saved Rule's logic without depending on the engine's stateful
 // firing semantics.
+//
+// NaN inputs short-circuit to false: every comparison against NaN is
+// false, so a rule firing rate computed against a corrupted state
+// would silently drop to 0 instead of erroring. Caller decides whether
+// to treat NaN as a missing data condition or a hard failure.
 func alertsRuleMatches(r alerts.Rule, s alerts.Snapshot) bool {
 	if r.Symbol != s.Symbol {
 		return false
 	}
 	switch r.Kind {
 	case alerts.RuleDPIAbove:
+		if math.IsNaN(s.DPI.Composite) {
+			return false
+		}
 		return s.DPI.Composite > r.Threshold
 	case alerts.RuleDPIBelow:
+		if math.IsNaN(s.DPI.Composite) {
+			return false
+		}
 		return s.DPI.Composite < r.Threshold
 	case alerts.RuleNetGEXAbove:
+		if math.IsNaN(s.NetGEX) {
+			return false
+		}
 		return s.NetGEX > r.Threshold
 	case alerts.RuleNetGEXBelow:
+		if math.IsNaN(s.NetGEX) {
+			return false
+		}
 		return s.NetGEX < r.Threshold
 	case alerts.RuleCharmZone:
 		return zoneCode(r.StringArg) == s.CharmZone
 	case alerts.RuleRegime:
 		return regimeCode(r.StringArg) == s.Regime
 	case alerts.RulePinProb:
+		if math.IsNaN(s.Pin.TopProbability) {
+			return false
+		}
 		return s.Pin.Active && s.Pin.TopProbability > r.Threshold
 	}
 	return false

@@ -6,7 +6,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jackc/pgerrcode"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"golang.org/x/crypto/bcrypt"
 )
@@ -110,13 +112,19 @@ func normalizeEmail(email string) string {
 	return strings.ToLower(strings.TrimSpace(email))
 }
 
-// isUniqueViolation matches pg's "duplicate key" SQLSTATE 23505.
+// isUniqueViolation matches pg's "duplicate key" SQLSTATE 23505 via
+// the typed pgconn.PgError. Previous string-match implementation broke
+// when locale-translated error messages arrived from non-English server
+// builds.
 func isUniqueViolation(err error) bool {
 	if err == nil {
 		return false
 	}
-	return strings.Contains(err.Error(), "23505") ||
-		strings.Contains(strings.ToLower(err.Error()), "duplicate key")
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		return pgErr.Code == pgerrcode.UniqueViolation
+	}
+	return false
 }
 
 // HashPassword returns a bcrypt digest at the default cost. Returns
