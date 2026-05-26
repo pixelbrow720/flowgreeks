@@ -17,6 +17,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -83,7 +84,8 @@ func main() {
 	r.Use(api.MetricsMiddleware)
 
 	r.Get("/health", healthHandler)
-	r.Get("/health/ready", readinessHandler(nc, cfg))
+	var draining atomic.Bool
+	r.Get("/health/ready", readinessHandler(nc, cfg, &draining))
 	r.Method(http.MethodGet, "/metrics", promhttp.Handler())
 
 	// Auth issuer is set up first so we can decide whether protected
@@ -191,6 +193,23 @@ func main() {
 		log.Info("shutdown signal received", "signal", sig.String())
 	}
 
+	// Phase 1: flip readiness to draining and wait the configured grace
+	// so load balancers / k8s pull this instance from rotation BEFORE
+	// any in-flight request gets cut. Default 5s — covers a 1-2s probe
+	// interval with margin. Skipped when SHUTDOWN_DRAIN_DELAY=0.
+	draining.Store(true)
+	drainDelay := 5 * time.Second
+	if v := os.Getenv("SHUTDOWN_DRAIN_DELAY"); v != "" {
+		if d, err := time.ParseDuration(v); err == nil {
+			drainDelay = d
+		}
+	}
+	if drainDelay > 0 {
+		log.Info("draining: /health/ready now reports 503", "delay", drainDelay.String())
+		time.Sleep(drainDelay)
+	}
+
+	// Phase 2: stop accepting new connections, finish in-flight ones.
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer shutdownCancel()
 	if err := srv.Shutdown(shutdownCtx); err != nil {
@@ -214,8 +233,13 @@ func healthHandler(w http.ResponseWriter, _ *http.Request) {
 // "dependencies up" — the orchestrator should withhold traffic until
 // this returns 200. Using this instead of /health for k8s readinessProbe
 // avoids restart loops when Postgres is briefly slow.
-func readinessHandler(nc *nats.Conn, cfg *config.Config) http.HandlerFunc {
-	return readinessHandlerFor(
+//
+// During graceful shutdown, draining flips to true; readiness returns
+// 503 with status="draining" so the load balancer pulls this instance
+// from rotation before in-flight requests time out.
+func readinessHandler(nc *nats.Conn, cfg *config.Config, draining *atomic.Bool) http.HandlerFunc {
+	return readinessHandlerForState(
+		draining,
 		func() (bool, string) {
 			if nc != nil && nc.IsConnected() {
 				return true, ""
@@ -244,10 +268,11 @@ func readinessHandler(nc *nats.Conn, cfg *config.Config) http.HandlerFunc {
 	)
 }
 
-// readinessHandlerFor takes the per-dep check funcs as plain closures so
-// the handler logic (status assembly + JSON shape + 503 decision) can be
-// unit-tested without a real NATS or Postgres.
-func readinessHandlerFor(natsCheck func() (bool, string),
+// readinessHandlerForState is the testable form. draining can be nil
+// (always-ready except for dep failure); pass a real flag in production
+// so shutdown flips it.
+func readinessHandlerForState(draining *atomic.Bool,
+	natsCheck func() (bool, string),
 	postgresCheck func(context.Context) (bool, string)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		type depStatus struct {
@@ -261,6 +286,13 @@ func readinessHandlerFor(natsCheck func() (bool, string),
 		}{
 			Service: "api",
 			Deps:    make(map[string]depStatus, 2),
+		}
+		if draining != nil && draining.Load() {
+			out.Status = "draining"
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_ = json.NewEncoder(w).Encode(out)
+			return
 		}
 		allOK := true
 
@@ -290,6 +322,13 @@ func readinessHandlerFor(natsCheck func() (bool, string),
 		}
 		_ = json.NewEncoder(w).Encode(out)
 	}
+}
+
+// readinessHandlerFor is kept as the back-compat entry point used by
+// existing tests — always reports ready / not_ready with no draining.
+func readinessHandlerFor(natsCheck func() (bool, string),
+	postgresCheck func(context.Context) (bool, string)) http.HandlerFunc {
+	return readinessHandlerForState(nil, natsCheck, postgresCheck)
 }
 
 // setupAuth mounts /auth/{signup,login,me} and returns the issuer +
