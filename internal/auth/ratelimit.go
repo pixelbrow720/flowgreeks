@@ -105,6 +105,42 @@ func (rl *RateLimiter) Middleware(next http.Handler) http.Handler {
 	})
 }
 
+// MiddlewareKeyed applies the limiter using a caller-provided key
+// extractor. When the extractor returns an empty string the request
+// falls through ungated — useful when the limiter is only meant to
+// apply to authenticated traffic.
+//
+// Used by the api binary to gate /api/{simulate,backtest,alerts/*}
+// per JWT user id rather than per IP.
+func (rl *RateLimiter) MiddlewareKeyed(keyFn func(*http.Request) string) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			key := keyFn(r)
+			if key == "" {
+				next.ServeHTTP(w, r)
+				return
+			}
+			if ok, retry := rl.Allow(key); !ok {
+				w.Header().Set("Retry-After", retrySeconds(retry))
+				writeErr(w, http.StatusTooManyRequests, "rate limit exceeded; retry later")
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
+// UserKeyOrIP returns the JWT user id when present (preferred) or the
+// remote IP otherwise. Anonymous calls (when AUTH_ENABLED=false) get
+// limited per IP, authenticated calls per user — so a noisy single
+// account can't tie up the global pool.
+func UserKeyOrIP(r *http.Request) string {
+	if c, ok := FromContext(r.Context()); ok {
+		return "u:" + strNum(c.UserID)
+	}
+	return "ip:" + remoteIP(r)
+}
+
 func (rl *RateLimiter) janitor() {
 	t := time.NewTicker(5 * time.Minute)
 	defer t.Stop()

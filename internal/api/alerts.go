@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"flowgreeks/internal/alerts"
 	"flowgreeks/internal/auth"
@@ -25,9 +26,12 @@ import (
 //	POST   /api/alerts/rules           — create or replace a rule
 //	DELETE /api/alerts/rules/{id}      — remove a rule
 //
-// User identity comes from the X-User-ID header (M6 auth replaces this).
+// User identity is taken from JWT claims when present (auth.Middleware
+// mounted on the protected group); X-User-ID stays as a dev escape hatch
+// for AUTH_ENABLED=false.
 type AlertHandlers struct {
 	Engine *alerts.Engine
+	Audit  auth.AuditSink // optional; nil = no audit logging
 }
 
 // MountAlerts registers the alerts REST surface.
@@ -127,6 +131,7 @@ func (h *AlertHandlers) upsert(w http.ResponseWriter, r *http.Request) {
 	}
 	rule.UserID = userID
 	h.Engine.AddRule(rule)
+	h.audit(r, "alert.rule.upsert", "id="+rule.ID+" symbol="+rule.Symbol.String())
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -140,8 +145,48 @@ func (h *AlertHandlers) delete(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusNotFound, "rule not found")
 		return
 	}
+	h.audit(r, "alert.rule.delete", "id="+id)
 	w.WriteHeader(http.StatusNoContent)
 }
+
+// audit emits a structured event for alert-rule mutations. Same sink
+// the auth handlers use, so login + rule-edit history live on the same
+// log stream and ship to one SIEM rule.
+func (h *AlertHandlers) audit(r *http.Request, kind string, detail string) {
+	if h.Audit == nil {
+		return
+	}
+	uid := int64(0)
+	email := ""
+	if c, ok := auth.FromContext(r.Context()); ok {
+		uid = c.UserID
+	}
+	h.Audit.Emit(r.Context(), auth.AuditEvent{
+		Kind:       auth.AuditKind(kind),
+		UserID:     uid,
+		Email:      email,
+		IP:         clientIP(r),
+		UserAgent:  r.UserAgent(),
+		Detail:     detail,
+		OccurredAt: timeNow(),
+	})
+}
+
+// clientIP returns the best-effort client address. Mirrors the auth
+// package helper so we don't have to export private auth internals.
+func clientIP(r *http.Request) string {
+	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+		if i := strings.IndexByte(xff, ','); i > 0 {
+			return strings.TrimSpace(xff[:i])
+		}
+		return strings.TrimSpace(xff)
+	}
+	return r.RemoteAddr
+}
+
+// timeNow is the package-level clock; tests may override it. Default
+// is time.Now via init below.
+var timeNow = func() time.Time { return time.Now() }
 
 // BrokerSink delivers Triggers to the api Broker as StateKindAlert
 // snapshots. WS clients subscribed to /ws/live with kind=alert (or no

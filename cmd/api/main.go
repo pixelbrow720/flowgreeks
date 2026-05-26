@@ -144,8 +144,20 @@ func main() {
 	} else {
 		log.Info("auth gate OFF — protected routes are open")
 	}
+	// Per-user rate limit on the protected surface. /api/simulate and
+	// /api/backtest each carry a 30s deadline server-side, so without
+	// a per-user gate a single account could fan out N concurrent
+	// requests and saturate compute. Generous default — 60 req / min,
+	// burst 30 — won't bother a real client; trips up obvious abuse.
+	apiLimiter := auth.NewRateLimiter(1.0, 30)
+	go func() {
+		<-rootCtx.Done()
+		apiLimiter.Close()
+	}()
+	protected.Use(apiLimiter.MiddlewareKeyed(auth.UserKeyOrIP))
 	handlers.MountProtected(protected)
-	(&api.AlertHandlers{Engine: alertEng}).Mount(protected)
+	auditSink := auth.NewSlogAuditSink(log.With("component", "audit"))
+	(&api.AlertHandlers{Engine: alertEng, Audit: auditSink}).Mount(protected)
 	r.Mount("/", protected)
 
 	live := &api.LiveHandler{
@@ -366,7 +378,13 @@ func setupAuth(ctx context.Context, cfg *config.Config, log *slog.Logger, r chi.
 		<-ctx.Done()
 		limiter.Close()
 	}()
-	h := &auth.Handlers{Store: store, RefreshStore: refreshStore, Issuer: issuer, Limiter: limiter}
+	h := &auth.Handlers{
+		Store:        store,
+		RefreshStore: refreshStore,
+		Issuer:       issuer,
+		Limiter:      limiter,
+		Audit:        auth.NewSlogAuditSink(log.With("component", "audit")),
+	}
 	h.Mount(r)
 	r.With(auth.Middleware(issuer)).Get("/auth/me", h.MeHandler())
 	log.Info("auth wired",
