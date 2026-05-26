@@ -55,6 +55,59 @@ All notable changes are recorded here in reverse chronological order. Format ins
 - **README quickstart** — three on-ramps (demo / app / local-dev) with curl examples + production checklist + repo layout map
 - **Makefile helpers** — `demo-up`, `demo-down`, `synth-state`, `ws-stress`, `backfill-plan`, `jetstream-setup`, `smoke-e2e`
 
+### Production-readiness pass (post-observability)
+
+While waiting on Databento unlock — every gap that would block real frontend integration or live use:
+
+- **Distributed tracing** (`internal/trace/`) — request-scoped trace id propagated via `X-Trace-ID` (HTTP) and `nats.Header` (NATS 2.x). `traceMiddleware` extracts upstream id, falls back to chi request id, otherwise generates a fresh 8-byte hex. `requestLogger` emits `trace_id` alongside `req_id` so slog lines from any binary can be grepped per request. Scope deliberately request-level only — every tick or per-second state publish is too high-volume to justify a header.
+- **WebSocket resume on reconnect** — `/ws/live` now pushes the last-known snapshot per `(symbol, kind)` immediately on `subscribe`, marked `type="snapshot.replay"`. Without this, clients had to wait up to 1s for the next compute publish, which surfaced as flicker on reconnect.
+- **Auth refresh tokens** — short-lived access JWT (1h) + long-lived refresh (30d). `/auth/{signup,login}` returns `{token, refresh_token, expires_in, user}`; `POST /auth/refresh` rotates both atomically; `POST /auth/logout` revokes the refresh token (idempotent). Migration `0005_refresh_tokens.up.sql` adds the `refresh_tokens` table; secrets stored as SHA-256 hashes only.
+- **CI smoke job** — third workflow job that boots the full demo stack via `docker compose --profile demo up -d --build`, waits up to 60s for `/health/ready`, then runs `scripts/smoke/e2e` against the api. Catches Dockerfile drift, compose service wiring, migration ordering — failures `go test ./...` can't see. Captures recent logs from every service on failure.
+- **Pagination** on `GET /api/alerts/rules` — accepts `?limit` (1-200, default 50) and `?offset` (default 0). Response shape changed to `{rules, total, offset, limit}`. `engine.ListRulesPage` is the canonical paginated reader; `ListRules` keeps the bare-slice signature plus stable ID-sort for callers that don't want pages.
+- **Pgxpool config from env** — `PostgresConfig` carries `MaxConns / MinConns / MaxConnLifetime / MaxConnIdleTime`. Encoded into the DSN as pgxpool query params (`pool_max_conns` etc.) so existing `pgxpool.New(cfg.Postgres.DSN())` call sites pick up tuning without per-call refactor. Empty values fall through to pgx defaults.
+- **Two-phase graceful shutdown** in `cmd/api` — on SIGTERM, flips `draining=true` so `/health/ready` returns 503 + `status="draining"`, sleeps `SHUTDOWN_DRAIN_DELAY` (default 5s) so the load balancer pulls this instance from rotation, THEN runs `srv.Shutdown(15s)`. Without the drain delay, k8s rolling restarts cut connections mid-request because the LB was still routing. `SHUTDOWN_DRAIN_DELAY=0` disables for local dev.
+- **Pgxpool consolidation** in `cmd/api` — auth, replay, and backtest now share a single pool owned by `main`. Previously each setup function opened its own pool with default `MaxConns=4×CPU`, stacking 3× the connection limit on the same database for zero isolation benefit.
+
+### Deep review pass (post-readiness)
+
+Four reviewer agents in parallel surfaced ~30 findings across feed/bus/store, greeks/dealer, replay/backtest/narrative/cmd, api/auth/alerts. Every finding either fixed or explicitly tracked under "Known gaps" below. See [docs/REVIEW.md](docs/REVIEW.md) for the full report and per-finding rationale.
+
+**Security cluster (P0):**
+
+- **JWT verifier pinned to HS256** — previously accepted any `*SigningMethodHMAC`, allowing alg-confusion downgrade. Also enforces `Issuer="flowgreeks"` so tokens minted by another service sharing the secret can't authenticate here.
+- **Refresh rotation atomic CAS** — replaced non-atomic Lookup → IsActive → Revoke with a single `UPDATE … RETURNING` via `ConsumeForRotation`. Two concurrent calls with the same refresh token both pass the lookup but only one wins the CAS — the loser sees `ErrRefreshTokenInactive`. Stops replay-after-leak.
+- **WebSocket origin default-deny** — `/ws/live` no longer sets `InsecureSkipVerify=true` when `Origins` is empty. Empty list means same-origin only; cross-origin upgrades from `evil.com` to a logged-in user's session are now blocked unless the origin is explicitly allowlisted.
+- **Webhook SSRF guard** — `alerts.NewWebhookSink` validates the URL at construction: `http(s)` scheme only, blocks loopback / private (RFC 1918) / link-local (incl. cloud metadata 169.254.169.254) / CGNAT (100.64/10) / IPv6 ULA (fc00::/7) / site-local. Returns `ErrWebhookBlockedTarget` so a hostile rule fails on save, not on first fire.
+- **Alerts authn** — `/api/alerts/*` prefers JWT claims via `callerUserID(r)` over the `X-User-ID` header. Header stays as the dev escape hatch when `AUTH_ENABLED=false`; spoof-via-header dies once the gate flips.
+
+**Data-loss cluster (P0):**
+
+- **ArchiveWriter + StateWriter final-flush context** — when `ctx.Err() != nil`, flush switches to a fresh 10s `context.Background()` deadline so the in-flight batch lands instead of `pgx.CopyFrom` returning `ctx.Err` immediately and the rows being silently logged + dropped.
+- **StateWriter lifecycle redesign** — replaced the racey `wg.Add-inside-Run` pattern with `closeCh + done + closeOnce + atomic.Bool running`, mirroring `ArchiveWriter`. `Close` self-drains when `Run` was never invoked. Previous code could pool-close while `Run` was still draining.
+- **Synthetic generator close race** — `Stop()` now closes `g.stop`, waits on a `sync.WaitGroup` of the 5 producer goroutines, THEN closes `g.out`. Previous code closed `g.out` immediately while producers were still mid-`select`, racing send-on-closed-channel panics. Added `rngMu` + `randIntn / randNorm / randFloat` helpers since `math/rand.Rand` isn't goroutine-safe.
+
+**Race cluster (P1):**
+
+- **Subscriber.dropped → atomic.Uint64** — was incremented under `Broker.mu.RLock` but read with no synchronization from `Dropped()` callers. `go test -race` would have flagged.
+- **Subscriber.filter → RWMutex + snapshotFilter** — `applyFilter` mutated maps on the WS read loop while `Broker.Publish` probed via `matches()` from the publisher goroutine. Concurrent map read/write. Added `filterMu`; `snapshotFilter()` copies under lock so cache-seeding can iterate without holding.
+- **Session.cancel race** — `Stop()` reading `s.cancel` while `Run()` was still scheduling `context.WithCancel` was a data race; under `-race` the read could observe `nil`, silently skipping cancellation. Replaced with `cancelMu+cancel` and a `doneOnce sync.Once` gating `close(s.done)`. `Run` re-checks `s.stopped` after publishing the cancel func.
+
+**Math cluster (P1):**
+
+- **TZ caching in `greeks.TimeToExpiryYears`** — `time.LoadLocation("America/New_York")` was called per tick, dominating the per-tick hot path on hosts where tzdata isn't memory-resident. Now cached at package init, falls back to UTC when tzdata is missing.
+- **`dealer.Simulate.NetPressure` sign** — was `ForcedNotional + CharmAid`; both share the `-spot×Δ` sign convention so addition inflated magnitude when charm and forced flow moved together. Now subtracts (matching the doc comment).
+- **Classifier two-generation reset** — replaced the "wipe everything" cap-hit reset with `curr / prev` two-generation maps. After rotation, hot strikes are still recoverable from the previous generation, so tick-test fallback doesn't regress to `UNKNOWN` for the entire chain after the first 10k unique strikes.
+- **Backtest annualisation factor** — `Sharpe = mean/stddev × sqrt(252)` was meaningless for 0DTE strategies that fire many trades intraday or none for days. New `annualisationFactor(n, from, to)` derives `sqrt(trades/year)` from the actual test window; falls back to no scaling when the window is too narrow to estimate.
+- **Backtest stream-end straggler** — open trade at end of stream now reports the actual `lastSpot` instead of `entrySpot` with `0%` return. Previous behaviour falsified P&L on truncated streams (replay cancel, ctx timeout): an open winner rendered flat.
+- **Backtest sortino** — dropped the `if mean == 0 return 0` short-circuit. Sortino is defined whenever downside deviation > 0.
+
+**Polish cluster (P2):**
+
+- `alerts.sortRulesByID` switched from O(n²) insertion sort to `sort.Slice`.
+- `alerts.OnSnapshot` `TsNs == 0 → use wall clock` check fixed: `time.Unix(0, 0).IsZero()` returns FALSE (epoch is 1970-01-01, not Go's zero time). Now checks `TsNs` directly.
+- `backtest.alertsRuleMatches` guards every numeric predicate (DPI / NetGEX / PinProb) against `NaN`. `NaN > x` is false in Go, so a corrupted snapshot would silently miss instead of surfacing.
+- `auth.isUniqueViolation` now matches via `pgconn.PgError` + `pgerrcode.UniqueViolation` instead of string-match on `"23505" / "duplicate key"`. Locale-translated server builds broke the previous matcher.
+
 ### Hot-path benchmarks (zero-alloc)
 
 | Component | Target | Achieved |
@@ -76,6 +129,6 @@ All notable changes are recorded here in reverse chronological order. Format ins
 
 - Frontend (M5) — separate shadcn track owned by user
 - Stripe billing (M6)
-- Stress test 1000 WS clients in CI (`scripts/ws_stress` exists, not wired to a CI gate yet)
-- Backfill execute path (skeleton only — needs Databento unlock)
-- Cross-binary distributed trace IDs (slog has request_id today)
+- `scripts/ws_stress` exists but isn't yet wired into a CI gate (would require a long-running api in the runner)
+- Backfill execute path (skeleton only — needs Databento unlock to wire `dbn_hist.GetRange`)
+- Live OPRA verification — Databento account locked since the bootstrap-debug session, manual support unlock required

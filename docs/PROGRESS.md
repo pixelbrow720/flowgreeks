@@ -12,32 +12,27 @@
 
 ## Current state
 
-**Phase:** M0–M9 backend + post-M9 hardening (A–H) + ops/security/observability follow-ups — **✅ COMPLETE**
+**Phase:** M0–M9 backend + post-M9 hardening (A–H) + observability + production-readiness pass + deep review — **✅ COMPLETE**
 
-**Last session:** 2026-05-26 — Marathon continued through 14 follow-up tracks while waiting on Databento OPRA unlock. 35+ commits on `main`. Backend + ops + security + observability all green; CHANGELOG.md captures the full arc.
+**Last session:** 2026-05-26 — Marathon continued through observability tracks → production-readiness work (tracing, WS resume, refresh tokens, CI smoke, pagination, pool tuning, two-phase shutdown) → 4-reviewer deep review pass surfacing 30 findings, 21 fixed across 7 commits. 60+ commits on `main` total. Backend production-shaped; tinggal nunggu Databento unlock buat live verification.
+
+**Latest commit head:**
 
 ```
-123b418 ci: add GitHub Actions test workflow
-e434e58 feat(api): POST /api/backtest/run endpoint
-ca6a37a feat(compute,store): persist dealer_state_1s to TimescaleDB
-09cd4f3 E: auth scaffolding — JWT + bcrypt + middleware + user CRUD
-98b9d98 D: end-to-end pipeline integration test
-522b49c B: backtest engine — predicate-driven strategy validation
-2c5d085 C: alerts engine — rule evaluator + delivery + REST + WS bridge
-4527521 A: WS replay control plane (/ws/replay/{session_id})
-72fdf9f docs(progress): consolidate session checkpoint covering M0-M9
-8d7eb71 fix(api): subscribe to narrative.> for dashboard wiring
-ecff0bb M9: rule-based narrative engine + compute integration
-04f67c5 M8 phase 3: Pin Probability Engine + compute wiring
-54b8362 M8 phase 2: REST POST /api/simulate/{symbol}
-3b5144c M8 phase 1: What-If Dealer Simulator
-5fe7a2e fix(dealer): cache NBBO so Lee-Ready can classify trade ticks
-4ac0030 M7 phase 1: replay reader + runner + CLI binary
-98c0d14 M4: REST + WebSocket API for live state delivery
-6c4861a M3: DPI scorer + Charm Clock zones + Flow Pulse oscillator
-4214229 fix(feed): bootstrap OPRA registry from Historical definition
-bfd4d2d M2: Greeks + dealer + GEX + basis
-7cf6281 M0+M1: foundation + live tick ingest
+9793e43 fix: P2 polish — sort.Slice, NaN guards, pgerrcode, epoch trap
+b8a12cc refactor(api): consolidate pgxpool — single shared pool
+864f330 fix(math): TZ caching + simulator sign + classifier reset + backtest annualisation
+8ba94ee fix(replay): Session.cancel race between Run and Stop
+d95d599 fix(api): WS Subscriber races — atomic dropped + RWMutex filter
+b3748e7 fix(store,synthetic): final-flush context + lifecycle + close race
+5ec2a0c security: harden auth + WS origin + webhook SSRF + alerts authn
+9c03d1b feat(api): two-phase graceful shutdown with drain delay
+e93fecb feat(config): postgres pool tuning from env
+e561def feat(alerts,api): paginate /api/alerts/rules
+ca78e40 ci: smoke job that runs docker compose --profile demo + smoke-e2e
+9e463b0 feat(auth): refresh tokens with rotation + revocation
+c3d4eda feat(api): WS resume — push cached snapshots on subscribe
+f559570 feat(trace): distributed trace id across HTTP + NATS
 ```
 
 **Workstream coverage:**
@@ -92,6 +87,27 @@ bfd4d2d M2: Greeks + dealer + GEX + basis
 - ✅ **Replay manager metrics** — sessions active gauge, created / rejected / finished counters, ticks published, publish errors
 - ✅ **Alerts engine metrics** — rules gauge, evaluations, fired / cooldown-suppressed by kind, deliveries + delivery errors by sink
 - ✅ **CHANGELOG.md** — chronological reference with hot-path benchmark table + live-data status + known gaps
+
+**Production-readiness pass (post-observability):**
+
+- ✅ **Distributed tracing** — `internal/trace/`, `X-Trace-ID` header propagation across HTTP + NATS, `trace_id` emitted in slog beside `req_id` for cross-binary log correlation
+- ✅ **WS resume on reconnect** — `/ws/live` pushes last-known snapshot per `(symbol, kind)` immediately on subscribe (`type="snapshot.replay"`); kills the up-to-1s flicker on reconnect
+- ✅ **Auth refresh tokens** — short-lived access JWT (1h) + long-lived refresh (30d) with rotation on use; migration `0005_refresh_tokens` adds the table; secrets stored as SHA-256 hashes; `/auth/{refresh,logout}` endpoints
+- ✅ **CI smoke job** — third workflow job that boots the demo stack via `docker compose --profile demo up -d --build`, polls `/health/ready`, runs `scripts/smoke/e2e`; catches Dockerfile / compose drift `go test` can't see
+- ✅ **Pagination** on `GET /api/alerts/rules` — `?limit` (1-200, default 50), `?offset`, response envelope `{rules, total, offset, limit}`
+- ✅ **Pgxpool config from env** — `POSTGRES_{MAX_CONNS,MIN_CONNS,MAX_CONN_LIFETIME,MAX_CONN_IDLE_TIME}` encoded into the DSN as pgxpool query params; per-binary tuning without per-call refactor
+- ✅ **Two-phase graceful shutdown** in `cmd/api` — flips `/health/ready` to 503 + `status="draining"`, sleeps `SHUTDOWN_DRAIN_DELAY` (5s), then `srv.Shutdown(15s)`; eliminates k8s rolling-restart connection cuts
+- ✅ **Pgxpool consolidation** in `cmd/api` — three independent pools (auth + replay + backtest) collapsed to one shared pool owned by `main`
+
+**Deep review pass:**
+
+Four `Explore` reviewer agents in parallel against package clusters → **30 findings**, **21 fixed across 7 commits**, 9 deferred / won't-fix. Full report in [docs/REVIEW.md](REVIEW.md).
+
+- ✅ **P0 security (5)** — JWT alg pin, refresh rotation atomic CAS, WS origin default-deny, webhook SSRF guard, alerts authn from JWT (commit `5ec2a0c`)
+- ✅ **P0 data-loss (3)** — archive + state-writer final-flush context, state-writer lifecycle redesign mirroring archive, synthetic close race + rng locking (commit `b3748e7`)
+- ✅ **P1 races (3)** — `Subscriber.dropped` atomic, `Subscriber.filter` RWMutex, `Session.cancel` race (commits `d95d599`, `8ba94ee`)
+- ✅ **P1 math (5)** — TZ caching in `TimeToExpiryYears`, simulator `NetPressure` sign, classifier two-generation reset, backtest annualisation factor from window, backtest stream-end straggler (commit `864f330`)
+- ✅ **P2 polish (4)** — `sort.Slice`, NaN guards on backtest predicates, `pgconn.PgError` typed match for unique violations, `time.Unix(0,0).IsZero()` epoch trap (commit `9793e43`)
 
 **Backend test surface:**
 

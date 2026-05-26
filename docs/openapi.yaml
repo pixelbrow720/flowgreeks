@@ -200,22 +200,30 @@ paths:
   /api/alerts/rules:
     get:
       tags: [Alerts]
-      summary: List alert rules for the current user
+      summary: List alert rules for the current user (paginated)
       operationId: listAlertRules
       parameters:
+        - in: query
+          name: limit
+          schema: { type: integer, minimum: 1, maximum: 200, default: 50 }
+          description: Page size, clamped to [1, 200]
+        - in: query
+          name: offset
+          schema: { type: integer, minimum: 0, default: 0 }
         - in: header
           name: X-User-ID
           required: false
           schema: { type: string }
-          description: User identity (placeholder; replaced by JWT subject post-M6)
+          description: |
+            Dev-only escape hatch. When AUTH_ENABLED=true the user id
+            is taken from JWT claims and this header is ignored.
       responses:
         "200":
-          description: Rule list
+          description: Paginated rule list
           content:
             application/json:
               schema:
-                type: array
-                items: { $ref: "#/components/schemas/AlertRule" }
+                $ref: "#/components/schemas/AlertRuleList"
     post:
       tags: [Alerts]
       summary: Create or replace an alert rule
@@ -225,6 +233,9 @@ paths:
           name: X-User-ID
           required: true
           schema: { type: string }
+          description: |
+            Dev-only escape hatch. When AUTH_ENABLED=true the user id
+            is taken from JWT claims and this header is ignored.
       requestBody:
         required: true
         content:
@@ -234,7 +245,7 @@ paths:
         "204": { description: Stored }
         "400": { $ref: "#/components/responses/BadRequest" }
         "401":
-          description: Missing X-User-ID
+          description: Missing user identity (no JWT and no X-User-ID)
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
@@ -320,6 +331,60 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
+
+  /auth/refresh:
+    post:
+      tags: [Auth]
+      summary: Rotate a refresh token for a fresh access + refresh pair
+      description: |
+        Atomic: the presented refresh token is revoked in the same
+        UPDATE that issues the new pair. Two concurrent calls with
+        the same refresh token both pass an earlier Lookup, but only
+        one wins the CAS and gets a 200 — the other sees 401. This
+        is the canonical replay-detection point.
+      operationId: postAuthRefresh
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/RefreshRequest" }
+      responses:
+        "200":
+          description: New access + refresh pair
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SessionResponse" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401":
+          description: Token unknown, revoked, or expired (replay-detection)
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "501":
+          description: Refresh disabled (no RefreshStore wired)
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+
+  /auth/logout:
+    post:
+      tags: [Auth]
+      summary: Revoke a refresh token (idempotent)
+      description: |
+        Revokes the presented refresh token. The access token, being
+        stateless, will continue to work until its 1h TTL — clients
+        should drop it from local state immediately. Empty body or
+        unknown token returns 204 (idempotent), so frontend logout
+        flow doesn't error on "already logged out".
+      operationId: postAuthLogout
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/RefreshRequest" }
+      responses:
+        "204": { description: Logged out (or already logged out) }
+        "400": { $ref: "#/components/responses/BadRequest" }
 
 components:
   securitySchemes:
@@ -614,11 +679,44 @@ components:
         email: { type: string, format: email }
         password: { type: string, format: password, minLength: 8 }
 
+    RefreshRequest:
+      type: object
+      required: [refresh_token]
+      properties:
+        refresh_token: { type: string }
+
     SessionResponse:
       type: object
+      required: [token, expires_in, user]
       properties:
-        token: { type: string }
+        token:
+          type: string
+          description: Short-lived access JWT (HS256, 1h TTL)
+        refresh_token:
+          type: string
+          description: |
+            Long-lived rotating refresh token (30d TTL). Stored
+            server-side as a SHA-256 hash; rotated on every
+            /auth/refresh call. Empty when refresh store is disabled.
+        expires_in:
+          type: integer
+          description: Access token lifetime in seconds (always 3600).
         user: { $ref: "#/components/schemas/User" }
+
+    AlertRuleList:
+      type: object
+      required: [rules, total, offset, limit]
+      properties:
+        rules:
+          type: array
+          items: { $ref: "#/components/schemas/AlertRule" }
+        total:
+          type: integer
+          description: Total rules matching the user filter, pre-pagination.
+        offset:
+          type: integer
+        limit:
+          type: integer
 
     User:
       type: object
