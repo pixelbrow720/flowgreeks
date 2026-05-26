@@ -1,5 +1,5 @@
 .PHONY: help up down logs ps build run-api run-compute run-ingest \
-        demo-up demo-down synth-state ws-stress backfill-plan \
+        demo-up demo-down synth-state ws-stress backfill-plan jetstream-setup \
         test test-v bench lint fmt vet tidy check \
         migrate-up migrate-down migrate-create clean
 
@@ -52,6 +52,9 @@ ws-stress: ## Stress /ws/live: make ws-stress N=1000 D=60s
 
 backfill-plan: ## Plan a backfill (dry run): make backfill-plan FROM=2026-05-01 TO=2026-05-02
 	go run ./scripts/backfill -from $(FROM) -to $(TO)
+
+jetstream-setup: ## Idempotently create / update TICKS, STATE, FLOW streams
+	go run ./scripts/jetstream_setup
 
 # ─── Code quality ───
 test: ## Run all tests
