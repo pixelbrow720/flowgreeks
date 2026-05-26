@@ -115,6 +115,18 @@ Defense-in-depth on top of the per-IP rate limiter — for distributed credentia
 | B1 | Per-IP rate limit alone doesn't stop a botnet rotating IPs across attempts on the same email | ✅ `3065252` — account lockout (migration 0007). 10 consecutive failures → 15min lock; `429 Retry-After`; even correct password refused during lock window. Audit `login.locked_trip` + `login.locked_out` at WARN. |
 | B2 | Databento client coverage at ~14% | ✅ `a7b8a78` — offline tests for `dbnFixedString`, `resolveSymbol` malformed inputs, `parseFutureSymbol` NQ→NDX, `convertCmbp1`, `bootstrapDataset` guard clauses. Coverage now 23%. Live-stream paths still need OPRA. |
 
+## Final hardening pass (post-backstop)
+
+Last sweep before frontend integration. Caps every remaining "could a hostile client wedge this" surface with a hard limit + a metric.
+
+| # | Finding | Status |
+|---|---|---|
+| F1 | `/ws/live` and `/ws/replay` accepted unbounded inbound frames — a hostile client could pin server memory by sending a huge JSON payload | ✅ `8d36519` — `SetReadLimit(4096)` on `/ws/live`, `SetReadLimit(1024)` on `/ws/replay`. Connection killed on overflow. |
+| F2 | `/ws/replay` still set `InsecureSkipVerify=true` after `/ws/live` had moved to default-deny | ✅ `8d36519` — `OriginPatterns: cfg.API.CORSOrigins`, mirrors `/ws/live` posture. |
+| F3 | No global HTTP body cap — routes that forgot per-handler `LimitReader` had no fallback | ✅ `8d36519` — `api.BodyLimit` middleware (1 MiB via `http.MaxBytesReader`) on every chi-mounted route. |
+| F4 | `/health` only — no canonical `/health/live` for k8s livenessProbe | ✅ `8d36519` — `/health/live` alias added. |
+| F5 | Auth surface had structured audit log but no Prometheus counters — SIEM rules had to grep slog | ✅ `8d36519` — `flowgreeks_auth_{login,signup,refresh}_attempts_total{result=...}`, `…_logouts_total`, `…_account_lockouts_total`. Bounded cardinality. |
+
 ## Files reviewed
 
 - `internal/feed/{symbol.go, types.go}` and entire `feed/databento/` + `feed/synthetic/`
@@ -136,8 +148,9 @@ The pattern is reusable. Spawn four `Explore` agents in parallel against the sam
 
 ---
 
-**Last updated:** 2026-05-27 (backstop layer)
+**Last updated:** 2026-05-27 (final hardening pass)
 **Original review:** 2026-05-26 (deep-review-pass-1)
 **Hardening pass:** 2026-05-27
-**Total findings:** 30 deep-review + 5 hardening + 2 backstop (25 fixed, 2 partially, 10 deferred / won't-fix)
-**Commits:** `5ec2a0c`, `b3748e7`, `d95d599`, `8ba94ee`, `864f330`, `b8a12cc`, `9793e43`, `4100e7f`, `3b1358a`, `afb7831`, `91a5dab`, `3065252`, `cde848e`, `a7b8a78`
+**Backstop layer:** 2026-05-27
+**Total findings:** 30 deep-review + 5 hardening + 2 backstop + 5 final (30 fixed, 2 partially, 10 deferred / won't-fix)
+**Commits:** `5ec2a0c`, `b3748e7`, `d95d599`, `8ba94ee`, `864f330`, `b8a12cc`, `9793e43`, `4100e7f`, `3b1358a`, `afb7831`, `91a5dab`, `3065252`, `cde848e`, `a7b8a78`, `8d36519`

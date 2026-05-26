@@ -40,8 +40,25 @@ paths:
   /health:
     get:
       tags: [System]
-      summary: Liveness probe
+      summary: Liveness probe (legacy alias for /health/live)
       operationId: getHealth
+      responses:
+        "200":
+          description: Service is alive
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HealthResponse"
+
+  /health/live:
+    get:
+      tags: [System]
+      summary: Liveness probe (k8s canonical name)
+      description: |
+        Identical semantics to `/health` — returns 200 as long as the
+        process is up. Use this as the k8s `livenessProbe` target.
+        For dependency reachability use `/health/ready`.
+      operationId: getLive
       responses:
         "200":
           description: Service is alive

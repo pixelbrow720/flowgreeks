@@ -14,11 +14,13 @@
 
 **Phase:** M0–M9 backend + post-M9 hardening (A–H) + observability + production-readiness pass + deep review + production-proven hardening — **✅ COMPLETE**
 
-**Last session:** 2026-05-27 — User-driven hardening pass on top of the deep review, then "kelarkan semuanya" extension. Closed every doable gap from the deep-review deferred pile + added two backstop layers (account lockout, nightly ws_stress CI). Now sitting at 23 fixed deep-review findings + 7 hardening commits.
+**Last session:** 2026-05-27 — User-driven hardening pass on top of the deep review, then "kelarkan semuanya" extension, then "lakukan semuanya sampai production-proven" final pass. Closed every doable gap from the deep-review deferred pile + added two backstop layers (account lockout, nightly ws_stress CI) + a final hardening pass (WS read limits, body cap, /health/live alias, auth metrics). Now sitting at 23 fixed deep-review findings + 8 hardening commits.
 
 **Latest commit head:**
 
 ```
+8d36519 feat(api,auth): WS read limits + body cap + /health/live + auth metrics
+f7e9c95 docs: refresh CHANGELOG/PROGRESS/REVIEW/HANDOFF for backstop layer
 a7b8a78 test(databento): cover dbnFixedString + resolveSymbol edge cases
 cde848e ci: nightly ws_stress against demo stack
 3065252 feat(auth): account lockout after repeated failed logins
@@ -135,6 +137,14 @@ Closing the structural gaps the deep review left deferred. Goal: move from "stru
 - ✅ **Account lockout** (migration 0007) — `users.failed_login_count` + `users.locked_until`. 10 consecutive fails → 15min lock; even correct password refused during the lock window. New audit kinds `auth.login.locked_trip` + `auth.login.locked_out` at WARN. Defense-in-depth above the per-IP RateLimiter — covers distributed credential-stuffing rotating IPs against the same email. (`3065252`)
 - ✅ **Nightly ws_stress CI** — `.github/workflows/nightly.yml` runs at 03:00 UTC + on-demand via `workflow_dispatch`. Three escalating tiers: 100c/30s smoke → 500c/60s soak → 1000c/60s target. Brings up `docker compose --profile demo`, fails the workflow if any tier can't sustain load, dumps `/metrics` + logs on failure. (`cde848e`)
 - ✅ **Databento offline coverage** — `dbnFixedString` trim cases, `resolveSymbol` malformed-input rejection, `parseFutureSymbol` NQ→NDX path, `convertCmbp1` (OPRA consolidated quote) round-trip, `bootstrapDataset` guard clauses. Coverage on `internal/feed/databento` now 23% (live-stream paths still need OPRA). (`a7b8a78`)
+
+**Final hardening pass (post-backstop):**
+
+- ✅ **WebSocket inbound read limits** — `/ws/live` `SetReadLimit(4096)` + `/ws/replay` `SetReadLimit(1024)`. Inbound shapes are tiny; anything beyond kills the connection before it can pin memory. (`8d36519`)
+- ✅ **`/ws/replay` origin default-deny** — replaced lingering `InsecureSkipVerify=true` with `OriginPatterns: cfg.API.CORSOrigins`, mirroring `/ws/live`. (`8d36519`)
+- ✅ **Global HTTP body cap** — new `api.BodyLimit` middleware (1 MiB via `http.MaxBytesReader`) on every chi-mounted route. Existing per-handler `io.LimitReader` stays as tighter inner bound. (`8d36519`)
+- ✅ **`/health/live` alias** — added next to `/health` so k8s livenessProbe + readinessProbe use canonical names. (`8d36519`)
+- ✅ **Auth Prometheus metrics** — `flowgreeks_auth_{login,signup,refresh}_attempts_total{result=...}`, `…_logouts_total`, `…_account_lockouts_total`. Bounded cardinality. Pairs with slog audit log. (`8d36519`)
 
 **Backend test surface:**
 

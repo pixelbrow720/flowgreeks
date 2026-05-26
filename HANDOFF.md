@@ -5,7 +5,14 @@
 
 ## TL;DR
 
-Backend is **structurally production-ready** AND **production-proven** for everything that doesn't require live OPRA data. Defense-in-depth layered: per-IP rate limit + per-user rate limit + account lockout + audit log + nightly ws_stress against the demo stack.
+Backend is **structurally production-ready** AND **production-proven** for everything that doesn't require live OPRA data. Defense-in-depth, six layers deep:
+
+1. Per-IP rate limit on `/auth/*`
+2. Per-user rate limit on protected REST routes
+3. Account lockout after 10 failed logins
+4. Refresh-token family revocation on reuse detection
+5. Global HTTP body cap + per-WS read limits
+6. Audit log + Prometheus metrics + nightly 1000-client ws_stress
 
 The next concrete blocker is the Databento OPRA account unlock — until that lands, we cannot do live verification, calibration, or sustained load tests against real data.
 
@@ -13,10 +20,12 @@ While waiting, the **frontend track (mockup2/)** is the most useful work. The mo
 
 ## Where we are
 
-**Phase:** M0–M9 backend + post-M9 hardening (A–H) + observability + production-readiness + deep review + production-proven hardening + backstop layer — **all complete**.
+**Phase:** M0–M9 backend + post-M9 hardening (A–H) + observability + production-readiness + deep review + production-proven hardening + backstop layer + final hardening — **all complete**.
 
 **Latest commit head (most recent first):**
 ```
+8d36519 feat(api,auth): WS read limits + body cap + /health/live + auth metrics
+f7e9c95 docs: refresh CHANGELOG/PROGRESS/REVIEW/HANDOFF for backstop layer
 a7b8a78 test(databento): cover dbnFixedString + resolveSymbol edge cases
 cde848e ci: nightly ws_stress against demo stack
 3065252 feat(auth): account lockout after repeated failed logins

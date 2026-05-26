@@ -153,6 +153,16 @@ Backstop layer for the per-IP rate limiter — addresses distributed credential-
 
 - **Nightly `ws_stress` CI workflow** — `.github/workflows/nightly.yml` runs at 03:00 UTC + on-demand via `workflow_dispatch`. Brings up `docker compose --profile demo`, polls `/health/ready`, then runs three escalating tiers: 100c/30s smoke → 500c/60s soak → 1000c/60s target (matches launch-readiness goal). Each tier exits non-zero if the api couldn't sustain the load. On failure: dumps `/metrics` tail + recent compose logs. Closes the `ws_stress not yet a CI gate` deferred note. (`cde848e`)
 
+### Final hardening pass (post-backstop)
+
+Finishing the production-proven posture — every remaining "could a hostile client wedge this" surface gets a cap or a metric.
+
+- **WebSocket inbound read limits** — `/ws/live` `SetReadLimit(4096)` and `/ws/replay` `SetReadLimit(1024)`. Inbound shapes are tiny (subscribe / unsubscribe JSON; pause / resume / set_speed JSON); anything beyond is malformed or hostile. The connection is killed on overflow before it can pin server memory. (`8d36519`)
+- **`/ws/replay` origin default-deny** — replaced lingering `InsecureSkipVerify=true` with `OriginPatterns: cfg.API.CORSOrigins`, mirroring the `/ws/live` posture. `/ws/replay` no longer accepts cross-origin upgrades unless the origin is explicitly allowlisted. (`8d36519`)
+- **Global HTTP body cap** — new `api.BodyLimit` middleware caps `r.Body` at 1 MiB via `http.MaxBytesReader`. Every chi-mounted route inherits the cap; existing per-handler `io.LimitReader` (4–16 KiB) stays as the tighter inner bound. Defense for routes that ever forget the inner limit. (`8d36519`)
+- **`/health/live` alias** — added next to `/health` so k8s `livenessProbe` + `readinessProbe` can use canonical names (`/health/live` + `/health/ready`). `/health` stays as the legacy alias. (`8d36519`)
+- **Auth Prometheus metrics** — `flowgreeks_auth_login_attempts_total{result=ok|fail|locked}`, `…_signup_attempts_total{result=ok|fail}`, `…_refresh_attempts_total{result=ok|fail|reuse_detected}`, `…_logouts_total`, `…_account_lockouts_total`. Cardinality bounded — no per-user / per-email labels. Pairs with the existing slog audit log so SIEM rules can alert on rate-of-change instead of polling logs. (`8d36519`)
+
 ### Hot-path benchmarks (zero-alloc)
 
 | Component | Target | Achieved |
