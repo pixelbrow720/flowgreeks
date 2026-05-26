@@ -1,5 +1,5 @@
 .PHONY: help up down logs ps build run-api run-compute run-ingest \
-        demo-up demo-down synth-state ws-stress backfill-plan jetstream-setup \
+        demo-up demo-down synth-state ws-stress backfill-plan jetstream-setup smoke-e2e \
         test test-v bench lint fmt vet tidy check \
         migrate-up migrate-down migrate-create clean
 
@@ -55,6 +55,9 @@ backfill-plan: ## Plan a backfill (dry run): make backfill-plan FROM=2026-05-01 
 
 jetstream-setup: ## Idempotently create / update TICKS, STATE, FLOW streams
 	go run ./scripts/jetstream_setup
+
+smoke-e2e: ## End-to-end smoke against demo stack: make smoke-e2e [URL=...]
+	go run ./scripts/smoke/e2e -url $(or $(URL),http://localhost:8080)
 
 # ─── Code quality ───
 test: ## Run all tests
