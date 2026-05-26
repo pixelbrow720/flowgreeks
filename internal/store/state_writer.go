@@ -13,6 +13,28 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promauto"
+)
+
+var (
+	stateRowsWritten = promauto.NewCounter(prometheus.CounterOpts{
+		Name: "flowgreeks_state_rows_written_total",
+		Help: "Total dealer_state_1s rows successfully COPYed to TimescaleDB.",
+	})
+	stateRowsDropped = promauto.NewCounter(prometheus.CounterOpts{
+		Name: "flowgreeks_state_rows_dropped_total",
+		Help: "Total dealer_state_1s rows dropped because the writer's buffer was full.",
+	})
+	stateFlushDuration = promauto.NewHistogram(prometheus.HistogramOpts{
+		Name:    "flowgreeks_state_flush_duration_seconds",
+		Help:    "Duration of a single batch COPY into dealer_state_1s.",
+		Buckets: prometheus.ExponentialBuckets(0.001, 2, 12),
+	})
+	stateFlushErrors = promauto.NewCounter(prometheus.CounterOpts{
+		Name: "flowgreeks_state_flush_errors_total",
+		Help: "Total flush failures against dealer_state_1s.",
+	})
 )
 
 // StateRow is the wire+row shape for one per-second snapshot. Matches
@@ -118,6 +140,7 @@ func (w *StateWriter) Write(r StateRow) error {
 	case w.in <- r:
 		return nil
 	default:
+		stateRowsDropped.Inc()
 		return errors.New("state writer buffer full")
 	}
 }
@@ -199,8 +222,15 @@ func (w *StateWriter) flush(ctx context.Context, rows []StateRow) error {
 	})
 	flushCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	_, err := w.pool.CopyFrom(flushCtx, pgx.Identifier{"dealer_state_1s"}, cols, src)
-	return err
+	start := time.Now()
+	n, err := w.pool.CopyFrom(flushCtx, pgx.Identifier{"dealer_state_1s"}, cols, src)
+	stateFlushDuration.Observe(time.Since(start).Seconds())
+	if err != nil {
+		stateFlushErrors.Inc()
+		return err
+	}
+	stateRowsWritten.Add(float64(n))
+	return nil
 }
 
 // QueryStates loads the historical state stream for one symbol over a
