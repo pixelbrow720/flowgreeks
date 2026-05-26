@@ -1,0 +1,571 @@
+openapi: 3.1.0
+info:
+  title: FlowGreeks API
+  version: 0.1.0
+  description: |
+    REST + WebSocket surface for FlowGreeks ("Read the Dealer") — real-time
+    options flow + dealer positioning intelligence for 0DTE SPX & NDX.
+
+    Auth: routes under `/auth/*` are public except `/auth/me`. All other
+    routes are currently open in dev (`AUTH_ENABLED=false`). Once auth
+    gating ships, protected routes accept `Authorization: Bearer <jwt>`.
+
+    WebSocket endpoints (`/ws/live`, `/ws/replay/{session_id}`) are not
+    described in this spec — see [docs/ARCHITECTURE.md](../docs/ARCHITECTURE.md).
+  contact:
+    name: FlowGreeks
+    url: https://flowgreeks.example
+  license:
+    name: Proprietary
+
+servers:
+  - url: http://localhost:8080
+    description: Local dev (docker compose default)
+
+tags:
+  - name: System
+    description: Health + diagnostics
+  - name: State
+    description: Live dealer state read surface
+  - name: Simulator
+    description: What-If Dealer Simulator
+  - name: Backtest
+    description: Strategy validation against historical state archive
+  - name: Alerts
+    description: User-defined trigger rules
+  - name: Auth
+    description: Account + session management
+
+paths:
+  /health:
+    get:
+      tags: [System]
+      summary: Liveness probe
+      operationId: getHealth
+      responses:
+        "200":
+          description: Service is alive
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HealthResponse"
+
+  /api/snapshot/{symbol}:
+    get:
+      tags: [State]
+      summary: Latest full state snapshot for a symbol
+      operationId: getSnapshot
+      parameters:
+        - $ref: "#/components/parameters/Symbol"
+      responses:
+        "200":
+          description: Latest snapshot — same shape as `state.<sym>.gex` NATS payload
+          headers:
+            X-Snapshot-Ts-Ns:
+              schema:
+                type: string
+                format: date-time
+              description: RFC3339 timestamp of the snapshot
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StateSnapshot"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "404": { $ref: "#/components/responses/NoStateYet" }
+
+  /api/levels/{symbol}:
+    get:
+      tags: [State]
+      summary: Key levels projection (cheap)
+      description: Just walls + flip + expected move from the latest snapshot. Use this when you don't need the full strike matrix.
+      operationId: getLevels
+      parameters:
+        - $ref: "#/components/parameters/Symbol"
+      responses:
+        "200":
+          description: Projected levels
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LevelsResponse"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "404": { $ref: "#/components/responses/NoStateYet" }
+
+  /api/simulate/{symbol}:
+    post:
+      tags: [Simulator]
+      summary: What-If Dealer Simulator
+      description: Runs the dealer-positioning simulator against the latest snapshot. Returns forced delta / notional plus top contributing strikes.
+      operationId: postSimulate
+      parameters:
+        - $ref: "#/components/parameters/Symbol"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SimulateRequest"
+      responses:
+        "200":
+          description: Simulator result
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SimulateResponse"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "404": { $ref: "#/components/responses/NoStateYet" }
+
+  /api/backtest/run:
+    post:
+      tags: [Backtest]
+      summary: Run a strategy against the historical dealer-state archive
+      description: |
+        Replays the `dealer_state_1s` archive over `[from, to)` and evaluates
+        an entry/exit predicate pair built from the same triple
+        (`kind`, `threshold`, `string_arg`) saved alert rules use.
+
+        Hard limits: range ≤ 31 days, 30s deadline, snapshots returned in
+        ascending ts.
+      operationId: postBacktestRun
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/BacktestRequest"
+      responses:
+        "200":
+          description: Strategy run summary + trade list
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BacktestResponse"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "404":
+          description: No state rows in range
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "503":
+          description: Backtest disabled (postgres unavailable at boot)
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "504":
+          description: Backtest exceeded the 30s budget
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+
+  /api/alerts/rules:
+    get:
+      tags: [Alerts]
+      summary: List alert rules for the current user
+      operationId: listAlertRules
+      parameters:
+        - in: header
+          name: X-User-ID
+          required: false
+          schema: { type: string }
+          description: User identity (placeholder; replaced by JWT subject post-M6)
+      responses:
+        "200":
+          description: Rule list
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/AlertRule" }
+    post:
+      tags: [Alerts]
+      summary: Create or replace an alert rule
+      operationId: upsertAlertRule
+      parameters:
+        - in: header
+          name: X-User-ID
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/AlertRule" }
+      responses:
+        "204": { description: Stored }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401":
+          description: Missing X-User-ID
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+
+  /api/alerts/rules/{id}:
+    delete:
+      tags: [Alerts]
+      summary: Delete an alert rule
+      operationId: deleteAlertRule
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string }
+      responses:
+        "204": { description: Removed }
+        "404":
+          description: Rule not found
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+
+  /auth/signup:
+    post:
+      tags: [Auth]
+      summary: Create a new account
+      operationId: postAuthSignup
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/Credentials" }
+      responses:
+        "200":
+          description: Token + user
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SessionResponse" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "409":
+          description: Email already taken
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+
+  /auth/login:
+    post:
+      tags: [Auth]
+      summary: Exchange credentials for a JWT
+      operationId: postAuthLogin
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/Credentials" }
+      responses:
+        "200":
+          description: Token + user
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SessionResponse" }
+        "401":
+          description: Invalid credentials
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+
+  /auth/me:
+    get:
+      tags: [Auth]
+      summary: Current authenticated user
+      operationId: getAuthMe
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: User
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/User" }
+        "401":
+          description: Missing or invalid token
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+
+  parameters:
+    Symbol:
+      in: path
+      name: symbol
+      required: true
+      schema:
+        type: string
+        enum: [spx, ndx, SPX, NDX]
+      description: Underlying ticker (case-insensitive)
+
+  responses:
+    BadRequest:
+      description: Bad input
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    NoStateYet:
+      description: Compute hasn't published a snapshot yet
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+
+  schemas:
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: string
+
+    HealthResponse:
+      type: object
+      required: [status, service]
+      properties:
+        status: { type: string, example: ok }
+        service: { type: string, example: api }
+
+    LevelsResponse:
+      type: object
+      properties:
+        spot: { type: number, format: double }
+        zero_gamma: { type: number, format: double }
+        call_wall: { type: number, format: double }
+        put_wall: { type: number, format: double }
+        expected_mv: { type: number, format: double }
+        net_gex: { type: number, format: double }
+        regime:
+          type: integer
+          description: "0=UNKNOWN, 1=SHORT_GAMMA, 2=LONG_GAMMA, 3=NEUTRAL"
+        ts_ns: { type: integer, format: int64 }
+
+    StateSnapshot:
+      type: object
+      description: Per-second dealer state (same wire shape as `state.<sym>.gex`)
+      properties:
+        ts_ns: { type: integer, format: int64 }
+        symbol: { type: integer, description: "1=SPX, 2=NDX" }
+        spot: { type: number, format: double }
+        basis_smooth: { type: number, format: double }
+        fut_front_sym: { type: string, example: ESM6 }
+        net_gex: { type: number, format: double }
+        zero_gamma: { type: number, format: double }
+        call_wall: { type: number, format: double }
+        put_wall: { type: number, format: double }
+        expected_mv: { type: number, format: double }
+        regime: { type: integer }
+        dpi: { $ref: "#/components/schemas/DPIBreakdown" }
+        flow_pulse: { $ref: "#/components/schemas/FlowPulse" }
+        charm_zone:
+          type: integer
+          description: "1=WEAK, 2=RISING, 3=PEAK, 4=FADING, 5=PIN"
+        charm_velocity_raw: { type: number, format: double }
+        pin: { $ref: "#/components/schemas/PinResult" }
+        strikes:
+          type: array
+          items: { $ref: "#/components/schemas/StrikeRow" }
+
+    DPIBreakdown:
+      type: object
+      properties:
+        composite: { type: number, format: double, minimum: 0, maximum: 100 }
+        net_gamma_sign: { type: number, format: double }
+        charm_velocity: { type: number, format: double }
+        vanna_sensitivity: { type: number, format: double }
+        time_to_close_decay: { type: number, format: double }
+        flow_concentration: { type: number, format: double }
+
+    FlowPulse:
+      type: object
+      properties:
+        gamma: { type: number, format: double }
+        charm: { type: number, format: double }
+        vanna: { type: number, format: double }
+        total: { type: number, format: double }
+
+    PinResult:
+      type: object
+      properties:
+        active: { type: boolean }
+        window_mins: { type: number, format: double }
+        top_strike: { type: number, format: double }
+        top_probability: { type: number, format: double }
+        candidates:
+          type: array
+          items: { $ref: "#/components/schemas/PinCandidate" }
+
+    PinCandidate:
+      type: object
+      properties:
+        strike: { type: number, format: double }
+        probability: { type: number, format: double }
+        gamma_strength: { type: number, format: double }
+        distance_factor: { type: number, format: double }
+        flow_persistence: { type: number, format: double }
+        time_factor: { type: number, format: double }
+
+    StrikeRow:
+      type: object
+      properties:
+        expiry:
+          type: integer
+          format: int32
+          description: YYYYMMDD
+        strike:
+          type: integer
+          format: int32
+          description: strike × 1000 (encode/decode helpers in feed package)
+        side: { type: integer, description: "1=CALL, 2=PUT" }
+        dealer_pos: { type: integer, format: int64 }
+        iv: { type: number, format: double }
+        gamma: { type: number, format: double }
+        charm: { type: number, format: double }
+        vanna: { type: number, format: double }
+        gex_notional: { type: number, format: double }
+
+    SimulateRequest:
+      type: object
+      properties:
+        spot_pct_change:
+          type: number
+          format: double
+          description: e.g. 0.01 = +1% spot move
+        duration_minutes: { type: number, format: double }
+        vol_pt_change:
+          type: number
+          format: double
+          description: e.g. 0.02 = +2 vol points
+
+    SimulateResponse:
+      type: object
+      properties:
+        symbol: { type: string }
+        spot: { type: number, format: double }
+        new_spot: { type: number, format: double }
+        duration_years: { type: number, format: double }
+        forced_delta: { type: number, format: double }
+        forced_notional: { type: number, format: double }
+        charm_aid: { type: number, format: double }
+        net_pressure: { type: number, format: double }
+        top_contributions:
+          type: array
+          items: { $ref: "#/components/schemas/StrikeContribution" }
+
+    StrikeContribution:
+      type: object
+      properties:
+        expiry: { type: integer, format: int32 }
+        strike: { type: number, format: double }
+        side: { type: string, enum: [C, P] }
+        old_delta: { type: number, format: double }
+        new_delta: { type: number, format: double }
+        delta_change: { type: number, format: double }
+        forced_notional: { type: number, format: double }
+
+    BacktestRequest:
+      type: object
+      required: [symbol, from, to, entry]
+      properties:
+        symbol: { type: string, enum: [spx, ndx, SPX, NDX] }
+        from: { type: string, format: date-time }
+        to: { type: string, format: date-time }
+        direction: { type: string, enum: [long, short], default: long }
+        max_hold_min: { type: number, format: double }
+        cooldown_min: { type: number, format: double, default: 5 }
+        name: { type: string }
+        entry: { $ref: "#/components/schemas/RuleSpec" }
+        exit:
+          allOf:
+            - $ref: "#/components/schemas/RuleSpec"
+            - nullable: true
+
+    RuleSpec:
+      type: object
+      required: [kind]
+      properties:
+        kind: { $ref: "#/components/schemas/RuleKind" }
+        threshold: { type: number, format: double }
+        string_arg: { type: string }
+
+    RuleKind:
+      type: string
+      enum:
+        - dpi_above
+        - dpi_below
+        - charm_zone
+        - regime
+        - pin_prob_above
+        - net_gex_above
+        - net_gex_below
+
+    BacktestResponse:
+      type: object
+      properties:
+        strategy: { type: string }
+        symbol: { type: string }
+        from: { type: string, format: date-time }
+        to: { type: string, format: date-time }
+        count: { type: integer }
+        wins: { type: integer }
+        losses: { type: integer }
+        win_rate: { type: number, format: double }
+        mean_return: { type: number, format: double }
+        stddev: { type: number, format: double }
+        sharpe: { type: number, format: double }
+        sortino: { type: number, format: double }
+        max_dd: { type: number, format: double }
+        total_return: { type: number, format: double }
+        snapshots_evaluated: { type: integer }
+        trades:
+          type: array
+          items: { $ref: "#/components/schemas/Trade" }
+
+    Trade:
+      type: object
+      properties:
+        entry_ts: { type: string, format: date-time }
+        exit_ts: { type: string, format: date-time }
+        entry_spot: { type: number, format: double }
+        exit_spot: { type: number, format: double }
+        direction: { type: string, enum: [long, short] }
+        return_pct: { type: number, format: double }
+        held_sec: { type: number, format: double }
+        exit_reason: { type: string }
+
+    AlertRule:
+      type: object
+      required: [id, symbol, kind]
+      properties:
+        id: { type: string }
+        user_id: { type: string }
+        symbol: { type: integer, description: "1=SPX, 2=NDX" }
+        kind: { $ref: "#/components/schemas/RuleKind" }
+        threshold: { type: number, format: double }
+        string_arg: { type: string }
+        cooldown_ns: { type: integer, format: int64 }
+        sinks:
+          type: array
+          items: { type: string }
+        enabled: { type: boolean }
+
+    Credentials:
+      type: object
+      required: [email, password]
+      properties:
+        email: { type: string, format: email }
+        password: { type: string, format: password, minLength: 8 }
+
+    SessionResponse:
+      type: object
+      properties:
+        token: { type: string }
+        user: { $ref: "#/components/schemas/User" }
+
+    User:
+      type: object
+      properties:
+        id: { type: integer, format: int64 }
+        email: { type: string, format: email }
+        tier:
+          type: string
+          enum: [free, recon, edge, quant]
