@@ -279,3 +279,152 @@ func TestConvertTradeFutures(t *testing.T) {
 		t.Errorf("Price = %v, want 5800", got.Price)
 	}
 }
+
+// TestDbnFixedString covers the helper used by bootstrap to trim
+// fixed-width vendor symbol buffers. The DBN format right-pads symbols
+// with NUL, so the helper has to find the first NUL — but also handle
+// the no-NUL case for max-length symbols.
+func TestDbnFixedString(t *testing.T) {
+	cases := []struct {
+		name string
+		in   []byte
+		want string
+	}{
+		{"trailing nuls", []byte("SPXW\x00\x00\x00\x00\x00"), "SPXW"},
+		{"no nul", []byte("SPXW123456"), "SPXW123456"},
+		{"empty", []byte{}, ""},
+		{"all nul", []byte{0, 0, 0}, ""},
+		{"nul mid-string keeps prefix", []byte("AB\x00CD"), "AB"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got := dbnFixedString(c.in)
+			if got != c.want {
+				t.Errorf("dbnFixedString(%q) = %q, want %q", c.in, got, c.want)
+			}
+		})
+	}
+}
+
+// TestResolveSymbol_Empty + the assorted invalid-shape cases — the
+// hot path in bootstrap is wrapped in a `if !ok continue`, so silent
+// returning false on garbage is the contract. These guard against
+// accidental panic paths if upstream sends malformed bytes.
+func TestResolveSymbol_RejectsMalformed(t *testing.T) {
+	cases := []string{
+		"",
+		"   ",
+		"SPXW",                       // too short for both option + future paths
+		"SPXW  250620X05810000",      // unknown side char
+		"SPXW  XX0620C05810000",      // bad year
+		"SPXW  25XX20C05810000",      // bad month
+		"SPXW  2506XXC05810000",      // bad day
+		"SPXW  250620CXXXXXX00",      // bad strike
+		"AAPL  250620C00200000",      // unknown root for option
+		"XX",                         // unknown future root
+	}
+	for _, c := range cases {
+		t.Run(c, func(t *testing.T) {
+			if _, ok := resolveSymbol(c); ok {
+				t.Errorf("resolveSymbol(%q) returned ok=true; should be false", c)
+			}
+		})
+	}
+}
+
+// TestResolveSymbol_AcceptsOptionAndFuturePaths confirms the dispatch
+// reaches both branches and the right metadata comes back.
+func TestResolveSymbol_AcceptsOptionAndFuturePaths(t *testing.T) {
+	t.Run("option", func(t *testing.T) {
+		m, ok := resolveSymbol("SPXW  250620C05810000")
+		if !ok {
+			t.Fatal("expected ok")
+		}
+		if m.AssetClass != feed.AssetClassOption {
+			t.Errorf("AssetClass = %v, want Option", m.AssetClass)
+		}
+	})
+	t.Run("future", func(t *testing.T) {
+		m, ok := resolveSymbol("ESM6")
+		if !ok {
+			t.Fatal("expected ok")
+		}
+		if m.AssetClass != feed.AssetClassFuture {
+			t.Errorf("AssetClass = %v, want Future", m.AssetClass)
+		}
+	})
+}
+
+// TestParseFutureSymbol_NQ exercises the NDX path (parseFutureSymbol
+// branches on the first 2 chars; the SPX path was already covered).
+func TestParseFutureSymbol_NQ(t *testing.T) {
+	m, ok := parseFutureSymbol("NQM6")
+	if !ok {
+		t.Fatal("parseFutureSymbol failed")
+	}
+	if m.Symbol != feed.SymbolNDX {
+		t.Errorf("Symbol = %v, want NDX", m.Symbol)
+	}
+	if feed.DecodeFuturesContract(m.Future) != "NQM6" {
+		t.Errorf("Future = %q, want NQM6", feed.DecodeFuturesContract(m.Future))
+	}
+}
+
+// TestConvertCmbp1ToTick exercises the consolidated-quote variant
+// (used for OPRA.PILLAR, separate path from MBP-1 used by GLBX).
+func TestConvertCmbp1ToTick(t *testing.T) {
+	meta := instrumentMeta{
+		Symbol:     feed.SymbolSPX,
+		AssetClass: feed.AssetClassOption,
+		Expiry:     20260620,
+		Strike:     5810000,
+		Side:       feed.SideCall,
+	}
+	msg := &dbn.Cmbp1Msg{
+		Header: dbn.RHeader{
+			TsEvent:      1_700_000_000_000_000_000,
+			InstrumentID: 999,
+		},
+		Level: dbn.ConsolidatedBidAskPair{
+			BidPx: 1_500_000_000, // 1.50
+			AskPx: 1_550_000_000, // 1.55
+			BidSz: 5,
+			AskSz: 7,
+		},
+	}
+	var got feed.Tick
+	convertCmbp1(&got, msg, meta, 1234)
+	if got.TickType != feed.TickTypeQuote {
+		t.Errorf("TickType = %v, want Quote", got.TickType)
+	}
+	if got.Bid != 1.50 || got.Ask != 1.55 {
+		t.Errorf("Bid/Ask = %v/%v, want 1.50/1.55", got.Bid, got.Ask)
+	}
+	if got.BidSize != 5 || got.AskSize != 7 {
+		t.Errorf("Sizes = %d/%d, want 5/7", got.BidSize, got.AskSize)
+	}
+	if got.InstrumentID != 999 {
+		t.Errorf("InstrumentID = %d, want 999", got.InstrumentID)
+	}
+}
+
+// TestBootstrapDataset_EmptyAPIKey + nil parent list — the only two
+// paths in bootstrapDataset that don't hit the network. Covers the
+// guard-clause behaviour.
+func TestBootstrapDataset_GuardClauses(t *testing.T) {
+	t.Run("empty api key", func(t *testing.T) {
+		_, err := bootstrapDataset("", feed.DatasetOPRAPillar, []string{"SPX.OPT"})
+		if err == nil {
+			t.Fatal("expected error on empty api key")
+		}
+	})
+	t.Run("empty symbols", func(t *testing.T) {
+		out, err := bootstrapDataset("k", feed.DatasetOPRAPillar, nil)
+		if err != nil {
+			t.Fatalf("nil symbols should return (nil,nil): %v", err)
+		}
+		if out != nil {
+			t.Errorf("expected nil map for nil symbols, got %v", out)
+		}
+	})
+}
