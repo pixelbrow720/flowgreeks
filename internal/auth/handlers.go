@@ -11,9 +11,10 @@ import (
 
 // Handlers wires login + signup + me on the api router.
 type Handlers struct {
-	Store  Store
-	Issuer *Issuer
-	Now    func() time.Time // injectable for tests; defaults to time.Now
+	Store   Store
+	Issuer  *Issuer
+	Limiter *RateLimiter // optional; nil = no rate limit
+	Now     func() time.Time // injectable for tests; defaults to time.Now
 }
 
 // Mount registers the auth REST surface on r. The middleware lives
@@ -24,10 +25,21 @@ type RouterLike interface {
 }
 
 func (h *Handlers) Mount(r RouterLike) {
-	r.Post("/auth/signup", h.signup)
-	r.Post("/auth/login", h.login)
+	r.Post("/auth/signup", h.rateLimited(h.signup))
+	r.Post("/auth/login", h.rateLimited(h.login))
 	// /auth/me is mounted separately by the api wiring because it
 	// needs to live behind the JWT middleware.
+}
+
+// rateLimited wraps a handler with the configured RateLimiter, if any.
+// Per-IP limit applies before any database work so brute-force traffic
+// can't tie up Postgres connections.
+func (h *Handlers) rateLimited(next http.HandlerFunc) http.HandlerFunc {
+	if h.Limiter == nil {
+		return next
+	}
+	wrapped := h.Limiter.Middleware(next)
+	return wrapped.ServeHTTP
 }
 
 // MeHandler returns the /auth/me HTTP handler. Caller is expected to
