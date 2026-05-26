@@ -216,13 +216,17 @@ func runDispatch(
 				return
 			}
 
+			ttLabel := tickTypeLabel(t.IsFuture(), uint8(t.TickType))
+
 			if err := pub.Publish(ctx, t); err != nil {
 				pubErr++
+				publishErrorsTotal.Inc()
 				if pubErr < 10 || pubErr%1000 == 0 {
 					log.Warn("nats publish failed", "err", err, "tick_type", t.TickType)
 				}
 			} else {
 				published++
+				publishedTotal.WithLabelValues(ttLabel).Inc()
 			}
 
 			if err := archive.Write(t); err != nil {
@@ -245,6 +249,7 @@ func runDispatch(
 			if !ok {
 				continue
 			}
+			feedErrorsTotal.Inc()
 			log.Warn("feed non-fatal error", "err", err)
 		}
 	}
