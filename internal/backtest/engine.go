@@ -99,6 +99,7 @@ func Run(ctx context.Context, strat Strategy, stream <-chan Snapshot) (Result, e
 		entryAt    time.Time
 		entrySpot  float64
 		lastExitAt time.Time
+		lastSpot   float64
 		trades     = []Trade{}
 		first, last time.Time
 	)
@@ -113,7 +114,18 @@ func Run(ctx context.Context, strat Strategy, stream <-chan Snapshot) (Result, e
 					if last.IsZero() {
 						last = entryAt
 					}
-					trades = append(trades, closeTrade(entryAt, last, entrySpot, last.Sub(entryAt).Seconds(), strat.Direction, "stream_end"))
+					exitSpot := lastSpot
+					if exitSpot == 0 {
+						exitSpot = entrySpot
+					}
+					trades = append(trades, Trade{
+						EntryTs: entryAt, ExitTs: last,
+						EntrySpot: entrySpot, ExitSpot: exitSpot,
+						Direction: strat.Direction,
+						ReturnPct: returnPct(entrySpot, exitSpot, strat.Direction),
+						Held:      last.Sub(entryAt),
+						ExitReason: "stream_end",
+					})
 				}
 				return summarize(strat.Name, trades, first, last), nil
 			}
@@ -121,6 +133,9 @@ func Run(ctx context.Context, strat Strategy, stream <-chan Snapshot) (Result, e
 				first = s.Ts
 			}
 			last = s.Ts
+			if s.Spot > 0 {
+				lastSpot = s.Spot
+			}
 
 			if open {
 				exit := false
@@ -185,6 +200,17 @@ func returnPct(entry, exit float64, dir Direction) float64 {
 }
 
 // summarize computes summary metrics over the trade list.
+//
+// Annualization: Sharpe and Sortino are scaled by sqrt(tradesPerYear),
+// where tradesPerYear is derived from the actual test window so a
+// strategy firing 4 trades/day and one firing 1/week aren't both
+// scaled by sqrt(252). When the window is too narrow to estimate
+// (single trade, zero-duration window) we leave the ratio in
+// trade-space.
+//
+// Sortino is computed independently of MeanReturn's sign — the previous
+// formula short-circuited to 0 when mean was exactly 0, which is wrong
+// by definition (Sortino is defined whenever downside deviation > 0).
 func summarize(name string, trades []Trade, from, to time.Time) Result {
 	r := Result{Strategy: name, Trades: trades, From: from, To: to, Count: len(trades)}
 	if len(trades) == 0 {
@@ -202,13 +228,33 @@ func summarize(name string, trades []Trade, from, to time.Time) Result {
 	r.WinRate = float64(r.Wins) / float64(len(trades))
 	r.MeanReturn = mean(rets)
 	r.Stddev = stddev(rets, r.MeanReturn)
+
+	annFactor := annualisationFactor(len(trades), from, to)
 	if r.Stddev > 0 {
-		r.Sharpe = r.MeanReturn / r.Stddev * math.Sqrt(252)
+		r.Sharpe = r.MeanReturn / r.Stddev * annFactor
 	}
-	r.Sortino = sortino(rets, r.MeanReturn) * math.Sqrt(252)
+	r.Sortino = sortino(rets, r.MeanReturn) * annFactor
 	r.TotalRet = compoundReturn(rets)
 	r.MaxDD = maxDrawdown(rets)
 	return r
+}
+
+// annualisationFactor returns sqrt(trades/year) derived from the actual
+// test window. Falls back to 1 (no scaling) when the window is too
+// narrow to estimate, so the caller always gets a stable ratio.
+func annualisationFactor(n int, from, to time.Time) float64 {
+	if n < 2 || from.IsZero() || to.IsZero() {
+		return 1
+	}
+	d := to.Sub(from).Hours() / 24
+	if d <= 0 {
+		return 1
+	}
+	tradesPerYear := float64(n) * (365.25 / d)
+	if tradesPerYear <= 1 {
+		return 1
+	}
+	return math.Sqrt(tradesPerYear)
 }
 
 func mean(xs []float64) float64 {
@@ -233,11 +279,11 @@ func stddev(xs []float64, m float64) float64 {
 	return math.Sqrt(s / float64(len(xs)-1))
 }
 
-// sortino: stddev of negative returns only — penalizes downside.
+// sortino: mean / stddev of negative returns only — penalizes downside.
+// Defined whenever downside deviation > 0; the previous m == 0 short-
+// circuit returned 0 even when downside was real, which is wrong by
+// definition.
 func sortino(xs []float64, m float64) float64 {
-	if m == 0 {
-		return 0
-	}
 	var down float64
 	var n int
 	for _, x := range xs {
@@ -249,7 +295,11 @@ func sortino(xs []float64, m float64) float64 {
 	if n == 0 {
 		return 0
 	}
-	return m / math.Sqrt(down/float64(n))
+	dd := math.Sqrt(down / float64(n))
+	if dd == 0 {
+		return 0
+	}
+	return m / dd
 }
 
 // compoundReturn computes (1+r1)(1+r2)... − 1.

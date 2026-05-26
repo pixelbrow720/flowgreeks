@@ -149,7 +149,12 @@ func Simulate(
 	}
 
 	res.ForcedNotional = -res.ForcedDelta * res.NewSpot
-	res.NetPressure = res.ForcedNotional + res.CharmAid
+	// Charm naturally moves part of the required delta over the
+	// scenario window without dealers having to trade. Subtract
+	// CharmAid so NetPressure is the residual notional dealers
+	// actually need to execute. Both terms share the -spot×Δ sign
+	// convention, so subtraction (not addition) reduces magnitude.
+	res.NetPressure = res.ForcedNotional - res.CharmAid
 
 	// Sort by |ForcedNotional| desc, cap to maxTopContributions.
 	sortContribsByMagnitudeDesc(contributions)

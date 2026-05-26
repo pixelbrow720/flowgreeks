@@ -21,19 +21,27 @@ type strikeKey struct {
 }
 
 // Classifier implements Lee-Ready trade aggressor classification per
-// docs/COMPUTE_MODEL.md §3. State: last trade price per strike, used as
-// tick-test fallback when a print lands exactly at the mid.
+// docs/COMPUTE_MODEL.md §3.
+//
+// State: two-generation last-trade-price map. When the active map hits
+// maxClassifierStrikes we rotate (curr → prev, fresh curr), so a hot
+// strike's price is still recoverable until the next rotation. The
+// previous design wiped ALL history on reset, which made every other
+// strike's tick-test fallback return UNKNOWN until it traded again — on
+// a busy SPX day with thousands of strikes that regressed classification
+// quality the moment we crossed the cap.
 //
 // Concurrency: single-threaded by design. The compute service drives the
 // classifier from one event loop. If that invariant changes, wrap calls
 // in a mutex at the call site rather than paying the cost on every Tick.
 type Classifier struct {
-	last map[strikeKey]float64
+	curr map[strikeKey]float64
+	prev map[strikeKey]float64
 }
 
 // NewClassifier returns an empty Classifier.
 func NewClassifier() *Classifier {
-	return &Classifier{last: make(map[strikeKey]float64, 1024)}
+	return &Classifier{curr: make(map[strikeKey]float64, 1024)}
 }
 
 // Classify returns the aggressor side for a trade tick following the
@@ -63,7 +71,7 @@ func (c *Classifier) Classify(t feed.Tick) feed.Aggressor {
 	case t.Price < mid:
 		ag = feed.AggressorSell
 	default:
-		last, ok := c.last[k]
+		last, ok := c.lookupLast(k)
 		switch {
 		case !ok:
 			ag = feed.AggressorUnknown
@@ -76,9 +84,25 @@ func (c *Classifier) Classify(t feed.Tick) feed.Aggressor {
 		}
 	}
 
-	if len(c.last) >= maxClassifierStrikes {
-		c.last = make(map[strikeKey]float64, maxClassifierStrikes)
+	if len(c.curr) >= maxClassifierStrikes {
+		c.prev = c.curr
+		c.curr = make(map[strikeKey]float64, maxClassifierStrikes)
 	}
-	c.last[k] = t.Price
+	c.curr[k] = t.Price
 	return ag
+}
+
+// lookupLast checks the active generation first, then the previous
+// generation. The two-generation design preserves the most recent
+// trade price for any strike that traded in the last 1-2 cap rotations.
+func (c *Classifier) lookupLast(k strikeKey) (float64, bool) {
+	if v, ok := c.curr[k]; ok {
+		return v, true
+	}
+	if c.prev != nil {
+		if v, ok := c.prev[k]; ok {
+			return v, true
+		}
+	}
+	return 0, false
 }

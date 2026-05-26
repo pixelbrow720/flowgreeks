@@ -81,6 +81,17 @@ type Greeks struct {
 // fractional-year T parameter. Calendar year (365.25 d × 86400 s).
 const SecondsPerYear = 365.25 * 86400.0
 
+// nyLoc caches the America/New_York Location once at package init so
+// TimeToExpiryYears doesn't hit tzdata on every tick. Falls back to
+// UTC when tzdata is missing (e.g. minimal docker images).
+var nyLoc = func() *time.Location {
+	loc, err := time.LoadLocation("America/New_York")
+	if err != nil {
+		return time.UTC
+	}
+	return loc
+}()
+
 // TimeToExpiryYears converts an exchange-event timestamp (ns since epoch)
 // and an expiry encoded as YYYYMMDD uint32 into fractional years to a
 // 16:00 ET cutoff (PM-settled SPX is 4pm ET; AM-settled SPX is 9:30 ET
@@ -91,15 +102,10 @@ func TimeToExpiryYears(tsEventNanos uint64, expiryYYYYMMDD uint32) float64 {
 	if expiryYYYYMMDD == 0 {
 		return 0
 	}
-	// Decompose YYYYMMDD.
 	y := int(expiryYYYYMMDD / 10000)
 	m := int((expiryYYYYMMDD / 100) % 100)
 	d := int(expiryYYYYMMDD % 100)
-	loc, err := time.LoadLocation("America/New_York")
-	if err != nil {
-		loc = time.UTC
-	}
-	expTime := time.Date(y, time.Month(m), d, 16, 0, 0, 0, loc).UTC()
+	expTime := time.Date(y, time.Month(m), d, 16, 0, 0, 0, nyLoc).UTC()
 	now := time.Unix(0, int64(tsEventNanos)).UTC()
 	if !expTime.After(now) {
 		return 0
