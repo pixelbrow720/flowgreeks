@@ -12,9 +12,9 @@
 
 ## Current state
 
-**Phase:** M0–M9 backend + post-M9 hardening (A–H) + ops/security follow-ups — **✅ COMPLETE**
+**Phase:** M0–M9 backend + post-M9 hardening (A–H) + ops/security/observability follow-ups — **✅ COMPLETE**
 
-**Last session:** 2026-05-26 — Continued through 6 follow-up tracks while waiting on Databento OPRA unlock. 26+ commits on `main`. Backend + ops + security hardening all green.
+**Last session:** 2026-05-26 — Marathon continued through 14 follow-up tracks while waiting on Databento OPRA unlock. 35+ commits on `main`. Backend + ops + security + observability all green; CHANGELOG.md captures the full arc.
 
 ```
 123b418 ci: add GitHub Actions test workflow
@@ -76,6 +76,22 @@ bfd4d2d M2: Greeks + dealer + GEX + basis
 - ✅ **WS stress test** — `scripts/ws_stress` spins up N clients against `/ws/live`, reports connected count, aggregate msg/s, p50/p95/p99/max latency
 - ✅ **HTTP metrics middleware** — per-route Prometheus histograms + counters (`flowgreeks_http_requests_total`, `_request_duration_seconds`, `_response_bytes`) keyed by chi route pattern so cardinality stays bounded
 - ✅ **Auth rate limit** — per-IP token bucket on `/auth/{signup,login}`, 5 burst with ~12s refill, 429 + `Retry-After`
+
+**Observability + ops follow-ups (post-rate-limit):**
+
+- ✅ **Readiness probe** — `/health/ready` checks NATS + Postgres with 2s budget, returns per-dependency JSON; pair with k8s `readinessProbe`
+- ✅ **State writer metrics** — `flowgreeks_state_rows_{written,dropped}_total`, flush duration histogram, flush errors counter
+- ✅ **Backfill skeleton** — `scripts/backfill` dry-runs by default; real `dbn_hist.GetRange` glue lands on Databento unlock
+- ✅ **Production config guard** — refuses to boot under `APP_ENV=production` with weak defaults (dev DB password, short / placeholder JWT, empty CORS, debug log level)
+- ✅ **WS broker metrics** — subscribers gauge, publish + drop counters by symbol/kind
+- ✅ **README quickstart** — three on-ramps (demo / app / local-dev) + production checklist + repo layout
+- ✅ **Compute pipeline metrics** — ticks processed by symbol/tick_type, IV solver attempts + failures, aggregator iterations + duration, active strikes gauge
+- ✅ **Grafana dashboard** — `deploy/grafana/flowgreeks-pipeline.json`, 10 panels covering ingest, compute, api, archives, WS broker
+- ✅ **JetStream setup helper** — `scripts/jetstream_setup` idempotently creates / updates TICKS, STATE, FLOW streams to spec
+- ✅ **Prometheus alert rules** — `deploy/prometheus/flowgreeks.rules.yml`, 9 rules across pipeline-liveness / backpressure / http / quote-quality
+- ✅ **Replay manager metrics** — sessions active gauge, created / rejected / finished counters, ticks published, publish errors
+- ✅ **Alerts engine metrics** — rules gauge, evaluations, fired / cooldown-suppressed by kind, deliveries + delivery errors by sink
+- ✅ **CHANGELOG.md** — chronological reference with hot-path benchmark table + live-data status + known gaps
 
 **Backend test surface:**
 
