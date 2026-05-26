@@ -12,10 +12,9 @@ import (
 )
 
 type recordingPub struct {
-	mu     sync.Mutex
-	ticks  []feed.Tick
-	when   []time.Time
-	failOn int // 0 = never; >0 = fail on N-th publish
+	mu    sync.Mutex
+	ticks []feed.Tick
+	when  []time.Time
 }
 
 func (p *recordingPub) Publish(_ context.Context, t feed.Tick) error {

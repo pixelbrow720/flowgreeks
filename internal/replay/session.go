@@ -3,7 +3,6 @@ package replay
 import (
 	"context"
 	"errors"
-	"fmt"
 	"log/slog"
 	"math"
 	"sync"
@@ -362,15 +361,6 @@ func waitFor(anchorEvent uint64, anchorWall time.Time, tsEvent uint64, speed flo
 		return 30 * time.Second
 	}
 	return wait
-}
-
-// formatSessionID returns a deterministic id derived from range +
-// timestamp. Useful for tests; production uses the WS-supplied id.
-func formatSessionID(rng Range, ts time.Time) string {
-	return fmt.Sprintf("%s-%s-%d",
-		rng.Symbol.String(),
-		rng.Start.Format("20060102T150405"),
-		ts.UnixNano())
 }
 
 // Touch returns the current speed for diagnostic logging.

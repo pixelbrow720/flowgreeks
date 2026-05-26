@@ -69,9 +69,31 @@ func TestImpliedVol_WarmStart(t *testing.T) {
 
 func TestImpliedVol_NoBracket(t *testing.T) {
 	// Mid above maximum producible price (intrinsic + huge vol premium).
+	// 1e9 is past even the widened bracket (σ=10), so we still expect failure.
 	res := ImpliedVol(1e9, 5810, 5810, 0.0027, 0.045, 0.013, feed.SideCall, DefaultSolverConfig)
 	if res.Converged || res.Reason != "no bracket" {
 		t.Errorf("expected no-bracket failure, got %+v", res)
+	}
+}
+
+// TestImpliedVol_HighVolAutoWiden covers the deep-OTM 0DTE case where
+// the true σ exceeds the default VolMax=5.0 but stays under the widened
+// bound. Previously these chains returned "no bracket" and dropped out
+// of the snapshot. Now the solver widens once and converges.
+func TestImpliedVol_HighVolAutoWiden(t *testing.T) {
+	// Far OTM 0DTE call priced at σ=6.0 — outside default bracket but
+	// inside the widened [VolMin/10, VolMax*2] = [0.0001, 10] band.
+	const sigmaTrue = 6.0
+	price := BS(5810, 6800, 0.0027, 0.045, 0.013, sigmaTrue, feed.SideCall)
+	if price <= 0 {
+		t.Skip("price underflowed")
+	}
+	res := ImpliedVol(price, 5810, 6800, 0.0027, 0.045, 0.013, feed.SideCall, DefaultSolverConfig)
+	if !res.Converged {
+		t.Fatalf("expected widened-bracket convergence, got %+v", res)
+	}
+	if d := math.Abs(res.IV - sigmaTrue); d > 1e-3 {
+		t.Errorf("σ=%.4f recovered %.4f (diff %.2e)", sigmaTrue, res.IV, d)
 	}
 }
 

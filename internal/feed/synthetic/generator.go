@@ -179,9 +179,13 @@ func (g *Generator) runSpot(ctx context.Context) {
 }
 
 // strikeFor returns the k-th strike encoded as feed.Strike (price * 1000).
-// k ranges from -StrikeSteps to +StrikeSteps.
+// k ranges from -StrikeSteps to +StrikeSteps. Anchors the grid on the
+// CURRENT spot rather than cfg.Spot so a long-running generator that
+// drifts substantially still emits strikes around live ATM. Without
+// this, after a few percent drift the entire chain becomes deep-OTM /
+// deep-ITM and downstream consumers stop seeing realistic flow.
 func (g *Generator) strikeFor(k int) (uint32, float64) {
-	atm := math.Round(g.cfg.Spot/g.cfg.StrikeStep) * g.cfg.StrikeStep
+	atm := math.Round(g.Spot()/g.cfg.StrikeStep) * g.cfg.StrikeStep
 	price := atm + float64(k)*g.cfg.StrikeStep
 	return feed.EncodeStrike(price), price
 }

@@ -178,16 +178,6 @@ func Run(ctx context.Context, strat Strategy, stream <-chan Snapshot) (Result, e
 	}
 }
 
-func closeTrade(entry, exit time.Time, entrySpot, heldSec float64, dir Direction, reason string) Trade {
-	return Trade{
-		EntryTs: entry, ExitTs: exit,
-		EntrySpot: entrySpot, ExitSpot: entrySpot,
-		Direction: dir, ReturnPct: 0,
-		Held:      time.Duration(heldSec) * time.Second,
-		ExitReason: reason,
-	}
-}
-
 func returnPct(entry, exit float64, dir Direction) float64 {
 	if entry <= 0 {
 		return 0
