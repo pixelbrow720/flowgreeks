@@ -108,6 +108,40 @@ Four reviewer agents in parallel surfaced ~30 findings across feed/bus/store, gr
 - `backtest.alertsRuleMatches` guards every numeric predicate (DPI / NetGEX / PinProb) against `NaN`. `NaN > x` is false in Go, so a corrupted snapshot would silently miss instead of surfacing.
 - `auth.isUniqueViolation` now matches via `pgconn.PgError` + `pgerrcode.UniqueViolation` instead of string-match on `"23505" / "duplicate key"`. Locale-translated server builds broke the previous matcher.
 
+### Production-proven hardening (post-deep-review)
+
+User-driven hardening pass closing the gaps the deep review left open. Goal: move from "structurally production-ready" to "production-proven" before frontend integration.
+
+**Auth:**
+
+- **Refresh-token reuse detection** — every refresh token now carries a `family_id` (migration 0006). Login starts a new family; rotation copies the parent's family_id; replaying a *rotated* (revoked) token revokes the entire family via `RevokeFamily`. Legitimate user is forced to re-login on a leak — the canonical OAuth2-rotation defense. `ConsumeForRotation` returns the offending row alongside `ErrRefreshTokenInactive` so handlers have everything they need to act on it. New tests: reuse-revokes-family, distinct-logins-stay-isolated. (`4100e7f`)
+- **Audit log** — `auth.AuditEvent` + `auth.AuditSink` with slog backend. Login ok/fail, signup ok/fail, refresh ok/fail, **refresh.reuse_detected (WARN)**, logout — all emitted as structured records with kind, user_id, email, ip, user_agent, detail. Same sink wired into `AlertHandlers` so rule create/delete events live on the same log stream and ship under one SIEM rule. (`4100e7f`, `3b1358a`)
+
+**API surface rate limiting:**
+
+- **Per-user rate limit on protected routes** — `auth.RateLimiter.MiddlewareKeyed` + `auth.UserKeyOrIP`. `/api/simulate`, `/api/alerts/*`, `/api/backtest/run` now gated at 60 req/min, burst 30, keyed by JWT user id (falls through to per-IP for anonymous traffic). Each request can carry a 30s server-side deadline, so without this a single account fanning out N concurrent calls could saturate compute. New tests cover keyed-per-user isolation + anonymous IP fallthrough. (`3b1358a`)
+
+**Math:**
+
+- **Deep-OTM IV solver auto-widen** — `ImpliedVol` widens the bracket once (`VolMin/10` ↔ `VolMax*2`, capped `1e-6` ↔ `10`) when residuals share sign at both ends. Previously deep-OTM 0DTE chains with σ > 5.0 returned `"no bracket"` and dropped out of the snapshot. New `TestImpliedVol_HighVolAutoWiden` covers it. Doesn't compromise the unsolvable-mid path (still `"no bracket"` after widen). (`afb7831`)
+- **Synthetic generator strike recentre** — `strikeFor` now anchors on `g.Spot()` (current) instead of `cfg.Spot` (initial). After a few percent drift the entire chain became deep-OTM/ITM and downstream consumers stopped seeing realistic flow. (`afb7831`)
+
+**Dependency hygiene:**
+
+- **`google.golang.org/protobuf` 1.32.0 → 1.36.11** — clears `GO-2024-2611` (infinite loop in JSON unmarshaling). Indirect via `nats.go`; we don't call it ourselves but vuln scanners flag it.
+
+**Static analysis:**
+
+- Cleared every `staticcheck ./...` finding: dead `backtest.closeTrade`, dead `replay.formatSessionID`, unused `recordingPub.failOn` test field. `go vet` + `staticcheck` + `govulncheck` all clean.
+
+**CI:**
+
+- New **`security` job** in `.github/workflows/test.yml` runs `staticcheck` + `govulncheck` on every PR. Fails the build on any new dead-code finding or known-CVE bump.
+
+**Coverage:**
+
+- New `internal/store/state_writer_test.go` covers the offline lifecycle paths exposed by the deep-review redesign: buffer-full backpressure, write-after-close rejection, `closeOnce` guard against close-of-closed under concurrent Close, single-Run guard via `running.CompareAndSwap`, `derefF` nil-safety. Doesn't need a real pgxpool. (`91a5dab`)
+
 ### Hot-path benchmarks (zero-alloc)
 
 | Component | Target | Achieved |
@@ -125,10 +159,14 @@ Four reviewer agents in parallel surfaced ~30 findings across feed/bus/store, gr
 - **GLBX.MDP3** (futures) — end-to-end verified: Databento → ingest → NATS → archive → Postgres
 - **OPRA.PILLAR** (options) — blocked on Databento account unlock; bootstrap path verified against Python reference
 
-### Known gaps (deferred)
+### Known gaps (deferred — pending Databento unlock or post-launch)
 
-- Frontend (M5) — separate shadcn track owned by user
-- Stripe billing (M6)
-- `scripts/ws_stress` exists but isn't yet wired into a CI gate (would require a long-running api in the runner)
-- Backfill execute path (skeleton only — needs Databento unlock to wire `dbn_hist.GetRange`)
-- Live OPRA verification — Databento account locked since the bootstrap-debug session, manual support unlock required
+- **Frontend (M5)** — separate shadcn track owned by user (`flowgreeks-mockup/mockup2/`)
+- **Stripe billing (M6)**
+- **`scripts/ws_stress` not yet a CI gate** — would require a long-running api in the runner; documented as nightly-job candidate
+- **CSRF token** — REST is bearer-token only today, so dampnpact is low. Required iff frontend ever switches to cookie sessions.
+- **Backfill execute path** — skeleton only; needs Databento unlock to wire `dbn_hist.GetRange`
+- **Live OPRA verification** — Databento account locked since the bootstrap-debug session, support unlock required. GLBX.MDP3 (futures) end-to-end already verified.
+- **DPI / Charm Clock / Pin Probability calibration** — math is correct, but weight + threshold values are intuition-based. Needs backtest validation against historical 0DTE realisations once OPRA is live.
+- **External pentest** — internal review pass complete; third-party pentest still recommended pre-public-launch.
+- **Race detector locally** — Windows host has no `gcc`, so `-race` runs on CI only. CI's `test.yml` `build` job runs `go test -race ./...` on every PR.

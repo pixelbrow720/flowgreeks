@@ -12,13 +12,18 @@
 
 ## Current state
 
-**Phase:** M0–M9 backend + post-M9 hardening (A–H) + observability + production-readiness pass + deep review — **✅ COMPLETE**
+**Phase:** M0–M9 backend + post-M9 hardening (A–H) + observability + production-readiness pass + deep review + production-proven hardening — **✅ COMPLETE**
 
-**Last session:** 2026-05-26 — Marathon continued through observability tracks → production-readiness work (tracing, WS resume, refresh tokens, CI smoke, pagination, pool tuning, two-phase shutdown) → 4-reviewer deep review pass surfacing 30 findings, 21 fixed across 7 commits. 60+ commits on `main` total. Backend production-shaped; tinggal nunggu Databento unlock buat live verification.
+**Last session:** 2026-05-27 — User-driven hardening pass on top of the deep review. Closed 5 of the gaps the review flagged as deferred-but-doable: refresh-token reuse detection (family revocation), audit log for auth + alert events, per-user rate limit on the protected REST surface, deep-OTM IV solver auto-widen, synthetic generator strike recentre. Added staticcheck + govulncheck CI job, bumped protobuf to clear GO-2024-2611, added offline `StateWriter` lifecycle tests. 4 new commits on top of the deep-review series.
 
 **Latest commit head:**
 
 ```
+91a5dab test(store): cover StateWriter lifecycle paths offline
+afb7831 fix: deep-OTM IV widen + synth recenter + bump protobuf + CI security
+3b1358a feat(api): per-user rate limit on protected surface + alert audit
+4100e7f feat(auth): refresh-token reuse detection + audit log
+6e56041 docs: sweep CHANGELOG + PROGRESS + REVIEW + openapi for production-readiness + deep-review pass
 9793e43 fix: P2 polish — sort.Slice, NaN guards, pgerrcode, epoch trap
 b8a12cc refactor(api): consolidate pgxpool — single shared pool
 864f330 fix(math): TZ caching + simulator sign + classifier reset + backtest annualisation
@@ -108,6 +113,18 @@ Four `Explore` reviewer agents in parallel against package clusters → **30 fin
 - ✅ **P1 races (3)** — `Subscriber.dropped` atomic, `Subscriber.filter` RWMutex, `Session.cancel` race (commits `d95d599`, `8ba94ee`)
 - ✅ **P1 math (5)** — TZ caching in `TimeToExpiryYears`, simulator `NetPressure` sign, classifier two-generation reset, backtest annualisation factor from window, backtest stream-end straggler (commit `864f330`)
 - ✅ **P2 polish (4)** — `sort.Slice`, NaN guards on backtest predicates, `pgconn.PgError` typed match for unique violations, `time.Unix(0,0).IsZero()` epoch trap (commit `9793e43`)
+
+**Production-proven hardening (post-deep-review, 2026-05-27):**
+
+Closing the structural gaps the deep review left deferred. Goal: move from "structurally production-ready" to "production-proven" before frontend integration. Every fix has tests; everything still green under `go test ./...`.
+
+- ✅ **Refresh-token reuse detection** — migration 0006 adds `family_id`; replaying a rotated (revoked) refresh token revokes the entire family via `RevokeFamily`. Legitimate user is force-logged-out on a leak, the canonical OAuth2 defense. Tests: reuse-revokes-family, distinct-logins-stay-isolated. (`4100e7f`)
+- ✅ **Audit log** — `auth.AuditEvent` + `auth.AuditSink` + slog backend; login ok/fail, signup, refresh ok/fail, **refresh.reuse_detected (WARN)**, logout. Same sink wired into `AlertHandlers` for rule create/delete. (`4100e7f`, `3b1358a`)
+- ✅ **Per-user rate limit on protected routes** — `RateLimiter.MiddlewareKeyed` + `UserKeyOrIP`. `/api/{simulate,alerts,backtest}` 60 req/min, burst 30, keyed by JWT user id (per-IP fallthrough for anonymous). (`3b1358a`)
+- ✅ **Deep-OTM IV solver auto-widen** — `ImpliedVol` widens once when residuals share sign at both ends. Deep-OTM 0DTE chains with σ > 5.0 no longer drop out of the snapshot. (`afb7831`)
+- ✅ **Synthetic generator strike recentre** — `strikeFor` anchors on `g.Spot()` (current) instead of `cfg.Spot` (initial), so long-running synth keeps emitting strikes around live ATM. (`afb7831`)
+- ✅ **CI security job** — `staticcheck` + `govulncheck` on every PR. Bumped `google.golang.org/protobuf` 1.32.0 → 1.36.11 to clear `GO-2024-2611`. Cleared dead-code findings (`backtest.closeTrade`, `replay.formatSessionID`, test-only `recordingPub.failOn`). (`afb7831`)
+- ✅ **`internal/store/state_writer_test.go`** — offline lifecycle tests covering buffer-full backpressure, post-close-write rejection, `closeOnce` close-of-closed guard under concurrent Close, single-Run guard via `running.CompareAndSwap`, `derefF` nil-safety. No live pgxpool needed. (`91a5dab`)
 
 **Backend test surface:**
 

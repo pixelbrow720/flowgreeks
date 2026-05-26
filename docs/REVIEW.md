@@ -75,17 +75,36 @@ won't-fix" below.
 
 ## Deferred / won't-fix
 
-| # | Finding | Reason |
+| # | Finding | Status |
 |---|---|---|
-| 22 | Databento `client.go` error channel mixes diagnostic + fatal errors; bootstrap holds `c.mu` across HTTP call | Not blocking until OPRA unlock; refactor when revisiting live verification |
-| 23 | `scripts/synth_state` chain doesn't recentre on long runs (`strikeFor` uses `cfg.Spot`) | Synthetic generator scope-limited to dev / smoke; tracked, not blocking |
-| 24 | Greeks deep-OTM `clampTail` at ±8 → IV solver "no bracket" for very deep-OTM 0DTE | Edge case; current 0DTE chains we trade don't hit it |
-| 25 | `dealer.Aggregate` uses `sort.Slice` per second (~400 strikes) — closure alloc per call | Profiler hasn't flagged it; defer until it matters |
-| 26 | `cmd/compute` aggregator clones `flow5min` + `pinFlow` maps every tick | Same reasoning — measured, not bottleneck |
-| 27 | Narrative engine doesn't fire on pin-probability change at the same strike | Documented as intentional suppression for now |
-| 28 | Three reviewer items about coverage gaps (databento 14.3%, store 13.3%) | Live-side better tested through smoke + future OPRA verification |
-| 29 | `replay.Session` error subscriber goroutine has no return signal | Tooling-noise only, harmless |
-| 30 | Greeks API ergonomics — `BSInputs` struct vs positional args | Not worth churn pre-launch |
+| 22 | Databento `client.go` error channel mixes diagnostic + fatal errors; bootstrap holds `c.mu` across HTTP call | Deferred — not blocking until OPRA unlock; refactor when revisiting live verification |
+| 23 | `scripts/synth_state` chain doesn't recentre on long runs | ✅ Fixed in `afb7831` (`strikeFor` anchors on `g.Spot()`) |
+| 24 | Greeks deep-OTM IV solver "no bracket" for very deep-OTM 0DTE | ✅ Fixed in `afb7831` (auto-widen bracket once when residuals share sign) |
+| 25 | `dealer.Aggregate` uses `sort.Slice` per second (~400 strikes) — closure alloc per call | Deferred — profiler hasn't flagged it |
+| 26 | `cmd/compute` aggregator clones `flow5min` + `pinFlow` maps every tick | Deferred — measured, not bottleneck |
+| 27 | Narrative engine doesn't fire on pin-probability change at the same strike | Deferred — intentional suppression for now |
+| 28 | Coverage gaps (databento 14.3%, store 13.3%) | Partially fixed in `91a5dab` (offline `StateWriter` lifecycle tests). Live-side coverage waits on OPRA |
+| 29 | `replay.Session` error subscriber goroutine has no return signal | Deferred — tooling-noise only, harmless |
+| 30 | Greeks API ergonomics — `BSInputs` struct vs positional args | Deferred — not worth churn pre-launch |
+
+## Hardening pass (post-2026-05-26)
+
+User-driven follow-up after the deep review. Closes structural gaps the review left open. Goal: move from "structurally production-ready" to "production-proven" before frontend integration.
+
+| # | Finding | Status |
+|---|---|---|
+| H1 | Refresh tokens lacked reuse detection — leaked + legitimate tokens both succeeded | ✅ `4100e7f` — `family_id` (migration 0006) + `RevokeFamily` on inactive-token replay. Legitimate user is force-logged-out on a leak (canonical OAuth2 defense). Tests: reuse-revokes-family, distinct-logins-stay-isolated |
+| H2 | No audit log: login fail/ok, signup, refresh, rule mutations were silent | ✅ `4100e7f`, `3b1358a` — `auth.AuditEvent` + `auth.AuditSink` + slog backend. `refresh.reuse_detected` lifted to WARN. Same sink wired into `AlertHandlers` |
+| H3 | Per-user rate limit only on `/auth/*` — `/api/{simulate,backtest,alerts}` exposed to single-account DoS | ✅ `3b1358a` — `RateLimiter.MiddlewareKeyed` + `UserKeyOrIP`; 60/min, burst 30 |
+| H4 | No staticcheck / govulncheck in CI | ✅ `afb7831` — new `security` CI job; protobuf 1.32→1.36.11 (clears GO-2024-2611) |
+| H5 | Store coverage near-zero | ✅ `91a5dab` — offline lifecycle tests for `StateWriter` (buffer-full, post-close-write reject, closeOnce guard, single-Run guard, `derefF` nil-safety) |
+
+Still open (deferred to post-Databento-unlock or post-launch):
+
+- Race detector locally — no `gcc` on Windows host. CI's `test.yml` `build` job runs `go test -race ./...` on every PR.
+- `ws_stress` wired into a nightly CI gate — needs a long-running api in the runner; documented but not landed.
+- External pentest — recommended pre-public-launch.
+- DPI / Charm / Pin calibration vs realised 0DTE flow — needs OPRA unlock for ground truth.
 
 ## Files reviewed
 
@@ -108,7 +127,7 @@ The pattern is reusable. Spawn four `Explore` agents in parallel against the sam
 
 ---
 
-**Last updated:** 2026-05-26
-**Author:** deep-review-pass-1
-**Total findings:** 30 (21 fixed, 9 deferred / won't-fix)
-**Commits:** `5ec2a0c`, `b3748e7`, `d95d599`, `8ba94ee`, `864f330`, `b8a12cc`, `9793e43`
+**Last updated:** 2026-05-27 (hardening pass)
+**Original review:** 2026-05-26 (deep-review-pass-1)
+**Total findings:** 30 deep-review + 5 hardening (23 fixed, 2 partially, 10 deferred / won't-fix)
+**Commits:** `5ec2a0c`, `b3748e7`, `d95d599`, `8ba94ee`, `864f330`, `b8a12cc`, `9793e43`, `4100e7f`, `3b1358a`, `afb7831`, `91a5dab`
