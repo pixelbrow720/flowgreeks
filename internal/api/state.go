@@ -66,6 +66,40 @@ func (c *Cache) Get(sym feed.Symbol, kind StateKind) (Snapshot, bool) {
 	return s, ok
 }
 
+// SnapshotsFor returns the cached snapshots that match a SubFilter, in
+// no particular order. Used to seed a freshly-subscribed WS client with
+// last-known state so they don't have to wait for the next compute
+// publish (typically up to 1s gap).
+func (c *Cache) SnapshotsFor(filter SubFilter) []Snapshot {
+	c.mu.RLock()
+	out := make([]Snapshot, 0, len(c.entries))
+	for _, s := range c.entries {
+		if !matchesFilter(filter, s.Symbol, s.Kind) {
+			continue
+		}
+		out = append(out, s)
+	}
+	c.mu.RUnlock()
+	return out
+}
+
+// matchesFilter is the canonical SubFilter predicate, shared by
+// Cache.SnapshotsFor and Subscriber.matches so seeding and live fan-out
+// agree on what counts as "in scope".
+func matchesFilter(f SubFilter, sym feed.Symbol, kind StateKind) bool {
+	if len(f.Symbols) > 0 {
+		if _, ok := f.Symbols[sym]; !ok {
+			return false
+		}
+	}
+	if len(f.Kinds) > 0 {
+		if _, ok := f.Kinds[kind]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
 func cacheKey(sym feed.Symbol, kind StateKind) string {
 	return fmt.Sprintf("%d:%s", sym, kind)
 }
@@ -154,17 +188,7 @@ func (s *Subscriber) Events() <-chan Snapshot { return s.ch }
 func (s *Subscriber) Dropped() uint64 { return s.dropped }
 
 func (s *Subscriber) matches(snap Snapshot) bool {
-	if len(s.filter.Symbols) > 0 {
-		if _, ok := s.filter.Symbols[snap.Symbol]; !ok {
-			return false
-		}
-	}
-	if len(s.filter.Kinds) > 0 {
-		if _, ok := s.filter.Kinds[snap.Kind]; !ok {
-			return false
-		}
-	}
-	return true
+	return matchesFilter(s.filter, snap.Symbol, snap.Kind)
 }
 
 // SubscribeNATS wires the cache + broker to the NATS state + narrative

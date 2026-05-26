@@ -113,7 +113,25 @@ func (h *LiveHandler) readLoop(ctx context.Context, cancel context.CancelFunc, c
 			continue
 		}
 		switch msg.Action {
-		case "subscribe", "unsubscribe":
+		case "subscribe":
+			applyFilter(sub, msg)
+			// Push last-known snapshots so the client sees state
+			// immediately instead of waiting for the next compute
+			// publish (up to 1s gap). Marked type=snapshot.replay so
+			// clients can distinguish a primer from a live tick.
+			if h.Cache != nil {
+				for _, snap := range h.Cache.SnapshotsFor(sub.filter) {
+					_ = writeJSONWS(ctx, c, WSEvent{
+						Type:   "snapshot.replay",
+						Symbol: strings.ToLower(snap.Symbol.String()),
+						Kind:   string(snap.Kind),
+						TsNs:   snap.TsNs,
+						Data:   snap.Data,
+					})
+				}
+			}
+			_ = writeJSONWS(ctx, c, WSEvent{Type: "ack"})
+		case "unsubscribe":
 			applyFilter(sub, msg)
 			_ = writeJSONWS(ctx, c, WSEvent{Type: "ack"})
 		default:
