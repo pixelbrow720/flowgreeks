@@ -77,6 +77,7 @@ func main() {
 	r.Use(middleware.Recoverer)
 	r.Use(requestLogger(log))
 	r.Use(corsMiddleware(cfg.API.CORSOrigins))
+	r.Use(api.MetricsMiddleware)
 
 	r.Get("/health", healthHandler)
 	r.Method(http.MethodGet, "/metrics", promhttp.Handler())
