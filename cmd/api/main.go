@@ -27,6 +27,7 @@ import (
 	"flowgreeks/internal/config"
 	"flowgreeks/internal/logger"
 	"flowgreeks/internal/replay"
+	"flowgreeks/internal/trace"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
@@ -76,6 +77,7 @@ func main() {
 	r.Use(middleware.RequestID)
 	r.Use(middleware.RealIP)
 	r.Use(middleware.Recoverer)
+	r.Use(traceMiddleware)
 	r.Use(requestLogger(log))
 	r.Use(corsMiddleware(cfg.API.CORSOrigins))
 	r.Use(api.MetricsMiddleware)
@@ -411,7 +413,28 @@ func requestLogger(log interface {
 				"bytes", ww.BytesWritten(),
 				"duration_ms", time.Since(start).Milliseconds(),
 				"req_id", middleware.GetReqID(r.Context()),
+				"trace_id", trace.FromContext(r.Context()),
 			)
 		})
 	}
+}
+
+// traceMiddleware extracts an upstream trace id from X-Trace-ID, falling
+// back to chi's request id, otherwise generates a fresh one. The id is
+// stashed on the request context (via trace.WithID) and echoed back on
+// the response so clients can correlate.
+func traceMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		id := trace.FromHTTP(r)
+		if id == "" {
+			if reqID := middleware.GetReqID(r.Context()); reqID != "" {
+				id = reqID
+			} else {
+				id = trace.NewID()
+			}
+		}
+		w.Header().Set(trace.HeaderName, id)
+		ctx := trace.WithID(r.Context(), id)
+		next.ServeHTTP(w, r.WithContext(ctx))
+	})
 }
