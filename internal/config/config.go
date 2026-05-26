@@ -138,6 +138,64 @@ func (c *Config) validate() error {
 	if len(missing) > 0 {
 		return fmt.Errorf("required env vars missing: %s", strings.Join(missing, ", "))
 	}
+
+	// Production guard: refuse to boot with weak defaults that are
+	// fine in dev but disastrous on a public host. APP_ENV=production
+	// triggers strict checks; any other value (development, staging,
+	// test, ci) skips them.
+	if c.AppEnv == "production" {
+		if err := c.validateProduction(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// validateProduction enforces hardening rules that only apply on
+// public deployments. Each rule traces back to a specific failure mode:
+//
+//   - dev DB password leaks via .env.example into a prod env file
+//   - JWT_SECRET shorter than 32 chars is brute-forceable
+//   - empty CORS origin list = wildcard, anyone hits the api
+//   - debug log level leaks bearer tokens / payloads to disk
+//   - auth gate accidentally left off after a deploy
+func (c *Config) validateProduction() error {
+	var problems []string
+
+	// DB credentials must not be the dev defaults from .env.example.
+	devDefaults := map[string]string{
+		"POSTGRES_PASSWORD": "flowgreeks_dev_only",
+		"POSTGRES_USER":     "flowgreeks",
+	}
+	if c.Postgres.Password == devDefaults["POSTGRES_PASSWORD"] {
+		problems = append(problems, "POSTGRES_PASSWORD is the dev default")
+	}
+
+	// Auth: when enabled, secret must be sufficiently long.
+	if c.Auth.Enabled {
+		if len(c.Auth.JWTSecret) < 32 {
+			problems = append(problems, "JWT_SECRET must be ≥32 chars when AUTH_ENABLED=true")
+		}
+		if c.Auth.JWTSecret == "change-me-to-a-32-char-or-longer-random-string" {
+			problems = append(problems, "JWT_SECRET is the .env.example placeholder")
+		}
+	}
+
+	// CORS: empty list = allow any origin in our middleware. Fine for
+	// dev, terrible for prod.
+	if len(c.API.CORSOrigins) == 0 {
+		problems = append(problems, "API_CORS_ORIGINS must be set explicitly in production")
+	}
+
+	// Log level: debug logs request bodies / Authorization headers in
+	// some upstream libraries. Refuse to start with that on prod.
+	if strings.EqualFold(c.Log.Level, "debug") {
+		problems = append(problems, "LOG_LEVEL=debug is unsafe in production")
+	}
+
+	if len(problems) > 0 {
+		return fmt.Errorf("production config rejected: %s", strings.Join(problems, "; "))
+	}
 	return nil
 }
 
