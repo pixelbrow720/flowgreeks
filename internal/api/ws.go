@@ -127,7 +127,7 @@ func (h *LiveHandler) readLoop(ctx context.Context, cancel context.CancelFunc, c
 			// publish (up to 1s gap). Marked type=snapshot.replay so
 			// clients can distinguish a primer from a live tick.
 			if h.Cache != nil {
-				for _, snap := range h.Cache.SnapshotsFor(sub.filter) {
+				for _, snap := range h.Cache.SnapshotsFor(sub.snapshotFilter()) {
 					_ = writeJSONWS(ctx, c, WSEvent{
 						Type:   "snapshot.replay",
 						Symbol: strings.ToLower(snap.Symbol.String()),
@@ -148,8 +148,12 @@ func (h *LiveHandler) readLoop(ctx context.Context, cancel context.CancelFunc, c
 }
 
 // applyFilter mutates the Subscriber's filter — additive on subscribe,
-// subtractive on unsubscribe. Empty filter means "everything".
+// subtractive on unsubscribe. Empty filter means "everything". Holds
+// filterMu so a concurrent Broker.Publish probing matches() doesn't
+// race the map writes.
 func applyFilter(sub *Subscriber, m WSMessage) {
+	sub.filterMu.Lock()
+	defer sub.filterMu.Unlock()
 	if sub.filter.Symbols == nil {
 		sub.filter.Symbols = make(map[feed.Symbol]struct{})
 	}

@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"flowgreeks/internal/feed"
 
@@ -136,7 +137,7 @@ func (b *Broker) Publish(s Snapshot) {
 		select {
 		case sub.ch <- s:
 		default:
-			sub.dropped++
+			sub.dropped.Add(1)
 			wsDrops.WithLabelValues(symLabel(s.Symbol), string(s.Kind)).Inc()
 		}
 	}
@@ -177,18 +178,51 @@ type SubFilter struct {
 }
 
 // Subscriber is one WS connection's view onto the broker.
+//
+// filter is mutated by the WS read loop on subscribe/unsubscribe while
+// Broker.Publish reads it from the publisher goroutine. The filterMu
+// guards both ends; the lock is fine-grained enough that a slow
+// publisher only blocks filter mutations for the matches() probe, not
+// for the channel send.
+//
+// dropped is atomic so Dropped() callers (metrics, /admin) don't have
+// to synchronize with the publisher.
 type Subscriber struct {
-	ch      chan Snapshot
-	filter  SubFilter
-	dropped uint64
+	ch       chan Snapshot
+	filterMu sync.RWMutex
+	filter   SubFilter
+	dropped  atomic.Uint64
 }
 
 func (s *Subscriber) Events() <-chan Snapshot { return s.ch }
 
-func (s *Subscriber) Dropped() uint64 { return s.dropped }
+func (s *Subscriber) Dropped() uint64 { return s.dropped.Load() }
 
 func (s *Subscriber) matches(snap Snapshot) bool {
+	s.filterMu.RLock()
+	defer s.filterMu.RUnlock()
 	return matchesFilter(s.filter, snap.Symbol, snap.Kind)
+}
+
+// snapshotFilter copies the filter under lock so the caller can iterate
+// it (e.g. seeding from Cache) without holding the lock across slow ops.
+func (s *Subscriber) snapshotFilter() SubFilter {
+	s.filterMu.RLock()
+	defer s.filterMu.RUnlock()
+	out := SubFilter{}
+	if len(s.filter.Symbols) > 0 {
+		out.Symbols = make(map[feed.Symbol]struct{}, len(s.filter.Symbols))
+		for k := range s.filter.Symbols {
+			out.Symbols[k] = struct{}{}
+		}
+	}
+	if len(s.filter.Kinds) > 0 {
+		out.Kinds = make(map[StateKind]struct{}, len(s.filter.Kinds))
+		for k := range s.filter.Kinds {
+			out.Kinds[k] = struct{}{}
+		}
+	}
+	return out
 }
 
 // SubscribeNATS wires the cache + broker to the NATS state + narrative
