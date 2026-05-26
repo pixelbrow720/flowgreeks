@@ -106,6 +106,7 @@ func main() {
 	r.Use(middleware.Recoverer)
 	r.Use(traceMiddleware)
 	r.Use(requestLogger(log))
+	r.Use(api.SecurityHeaders)
 	r.Use(corsMiddleware(cfg.API.CORSOrigins))
 	r.Use(api.BodyLimit)
 	r.Use(api.MetricsMiddleware)
