@@ -1,5 +1,41 @@
 name: flowgreeks
 
+# ──────────────────────────────────────────────────────────────────────
+# Full FlowGreeks stack. Three profiles:
+#
+#   default profile (no flag) — infra only: postgres + redis + nats
+#     docker compose up -d
+#
+#   --profile app                — infra + 4 binaries (api, ingest,
+#                                   compute, replay)
+#                                   needs DATABENTO_API_KEY in env
+#     docker compose --profile app up -d
+#
+#   --profile demo              — infra + api + synth_state publisher
+#                                   for frontend dev WITHOUT databento
+#     docker compose --profile demo up -d
+#
+# Migrations run as a one-shot sidecar via the `migrate` service. It
+# blocks app startup via depends_on: condition: service_completed_successfully.
+# ──────────────────────────────────────────────────────────────────────
+
+x-go-build: &go-build
+  build:
+    context: ..
+    dockerfile: deploy/Dockerfile
+  restart: unless-stopped
+  env_file:
+    - ../.env
+
+x-app-env: &app-env
+  POSTGRES_HOST: postgres
+  POSTGRES_PORT: 5432
+  REDIS_HOST: redis
+  REDIS_PORT: 6379
+  NATS_URL: nats://nats:4222
+  LOG_LEVEL: info
+  LOG_FORMAT: json
+
 services:
   postgres:
     image: timescale/timescaledb:2.16.1-pg15
@@ -48,6 +84,119 @@ services:
       interval: 5s
       timeout: 3s
       retries: 10
+
+  # One-shot migration runner. Runs all up migrations in scripts/migrations
+  # then exits 0. App services depend on it via service_completed_successfully.
+  migrate:
+    profiles: ["app", "demo"]
+    image: migrate/migrate:v4.17.1
+    container_name: fg-migrate
+    restart: "no"
+    command:
+      - "-path=/migrations"
+      - "-database=postgres://${POSTGRES_USER:-flowgreeks}:${POSTGRES_PASSWORD:-flowgreeks_dev_only}@postgres:5432/${POSTGRES_DB:-flowgreeks}?sslmode=disable"
+      - "up"
+    volumes:
+      - ../scripts/migrations:/migrations:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  api:
+    <<: *go-build
+    profiles: ["app", "demo"]
+    container_name: fg-api
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+      args:
+        BINARY: api
+    environment:
+      <<: *app-env
+      API_LISTEN_ADDR: ":8080"
+      API_CORS_ORIGINS: ${API_CORS_ORIGINS:-http://localhost:3000}
+    ports:
+      - "8080:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      nats:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+
+  ingest:
+    <<: *go-build
+    profiles: ["app"]
+    container_name: fg-ingest
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+      args:
+        BINARY: ingest
+    environment:
+      <<: *app-env
+    depends_on:
+      postgres:
+        condition: service_healthy
+      nats:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+
+  compute:
+    <<: *go-build
+    profiles: ["app"]
+    container_name: fg-compute
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+      args:
+        BINARY: compute
+    environment:
+      <<: *app-env
+    depends_on:
+      nats:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+
+  replay:
+    <<: *go-build
+    profiles: ["app"]
+    container_name: fg-replay
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+      args:
+        BINARY: replay
+    environment:
+      <<: *app-env
+    depends_on:
+      postgres:
+        condition: service_healthy
+      nats:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+
+  # Demo profile only. Publishes synthetic state.<sym>.gex + narrative.<sym>
+  # so frontend can be exercised without databento or live ingest.
+  synth-state:
+    profiles: ["demo"]
+    container_name: fg-synth-state
+    image: golang:1.25-alpine
+    working_dir: /src
+    command: ["go", "run", "./scripts/synth_state"]
+    environment:
+      NATS_URL: nats://nats:4222
+    volumes:
+      - ..:/src
+    depends_on:
+      nats:
+        condition: service_healthy
 
 volumes:
   postgres-data:
