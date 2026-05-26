@@ -11,6 +11,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"log/slog"
 	"net/http"
@@ -80,6 +81,7 @@ func main() {
 	r.Use(api.MetricsMiddleware)
 
 	r.Get("/health", healthHandler)
+	r.Get("/health/ready", readinessHandler(nc, cfg))
 	r.Method(http.MethodGet, "/metrics", promhttp.Handler())
 
 	// Auth issuer is set up first so we can decide whether protected
@@ -200,6 +202,77 @@ func healthHandler(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write([]byte(`{"status":"ok","service":"api"}`))
+}
+
+// readinessHandler reports whether the api binary is ready to serve
+// real traffic. Checks NATS reachability and Postgres reachability.
+// Returns 200 with per-dependency status when all green, 503 otherwise.
+//
+// Liveness (/health) only signals "process up". Readiness signals
+// "dependencies up" — the orchestrator should withhold traffic until
+// this returns 200. Using this instead of /health for k8s readinessProbe
+// avoids restart loops when Postgres is briefly slow.
+func readinessHandler(nc *nats.Conn, cfg *config.Config) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		type depStatus struct {
+			OK    bool   `json:"ok"`
+			Error string `json:"error,omitempty"`
+		}
+		out := struct {
+			Status   string               `json:"status"`
+			Service  string               `json:"service"`
+			Deps     map[string]depStatus `json:"deps"`
+		}{
+			Service: "api",
+			Deps:    make(map[string]depStatus, 2),
+		}
+		allOK := true
+
+		// NATS: cheap — connection state is local.
+		if nc != nil && nc.IsConnected() {
+			out.Deps["nats"] = depStatus{OK: true}
+		} else {
+			allOK = false
+			msg := "not connected"
+			if nc != nil {
+				msg = nc.LastError().Error()
+				if msg == "" {
+					msg = nc.Status().String()
+				}
+			}
+			out.Deps["nats"] = depStatus{Error: msg}
+		}
+
+		// Postgres: open a short-lived pool to avoid coupling readiness to
+		// optional pools (replay, backtest, auth) that may legitimately
+		// be down. 2s budget total so the probe stays fast.
+		pingCtx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+		defer cancel()
+		pool, err := pgxpool.New(pingCtx, cfg.Postgres.DSN())
+		if err != nil {
+			allOK = false
+			out.Deps["postgres"] = depStatus{Error: "pool: " + err.Error()}
+		} else {
+			if perr := pool.Ping(pingCtx); perr != nil {
+				allOK = false
+				out.Deps["postgres"] = depStatus{Error: "ping: " + perr.Error()}
+			} else {
+				out.Deps["postgres"] = depStatus{OK: true}
+			}
+			pool.Close()
+		}
+
+		if allOK {
+			out.Status = "ready"
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+		} else {
+			out.Status = "not_ready"
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}
+		_ = json.NewEncoder(w).Encode(out)
+	}
 }
 
 // setupAuth mounts /auth/{signup,login,me} and returns the issuer +
