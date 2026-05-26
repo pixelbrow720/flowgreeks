@@ -4,8 +4,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net"
 	"net/http"
+	"net/url"
 	"sync"
 	"time"
 
@@ -17,6 +20,12 @@ var webhookAsyncErrors = promauto.NewCounter(prometheus.CounterOpts{
 	Name: "flowgreeks_alerts_webhook_async_errors_total",
 	Help: "Webhook deliveries that failed in the background (Deliver returned nil but the POST errored).",
 })
+
+// ErrWebhookBlockedTarget is returned by NewWebhookSink when the URL
+// resolves to a private / loopback / link-local address. We refuse to
+// turn the api binary into an open SSRF gateway against the cloud
+// metadata service, internal LAN, or sibling services on the same host.
+var ErrWebhookBlockedTarget = errors.New("alerts: webhook URL points to a blocked target (loopback / private / link-local)")
 
 // Sink is the delivery contract. Implementations must be non-blocking
 // or self-bound — Engine.dispatch holds an RLock while calling.
@@ -34,13 +43,85 @@ type WebhookSink struct {
 }
 
 // NewWebhookSink constructs a sink with sensible HTTP client defaults.
-func NewWebhookSink(url string) *WebhookSink {
+// Refuses URLs that resolve to a loopback, private, link-local, or
+// unspecified address — those would let alert rules turn the api
+// binary into an SSRF gateway against the cloud metadata service
+// (169.254.169.254), localhost services, or the LAN.
+//
+// Returns ErrWebhookBlockedTarget on failure. Caller decides whether
+// to surface that to the rule creator or fall back silently.
+func NewWebhookSink(rawURL string) (*WebhookSink, error) {
+	if err := validateWebhookURL(rawURL); err != nil {
+		return nil, err
+	}
 	return &WebhookSink{
-		URL: url,
+		URL: rawURL,
 		Client: &http.Client{
 			Timeout: 5 * time.Second,
 		},
+	}, nil
+}
+
+// validateWebhookURL parses the URL, requires http(s), and checks every
+// resolved IP against the blocklist. Done at sink construction so a
+// rule that points at 169.254.169.254 fails on save, not on first fire.
+func validateWebhookURL(rawURL string) error {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return fmt.Errorf("alerts: webhook URL parse: %w", err)
 	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return fmt.Errorf("alerts: webhook scheme %q not allowed", u.Scheme)
+	}
+	host := u.Hostname()
+	if host == "" {
+		return fmt.Errorf("alerts: webhook URL has empty host")
+	}
+	addrs, err := net.LookupIP(host)
+	if err != nil {
+		// DNS failure at validation time is itself suspicious — refuse.
+		return fmt.Errorf("alerts: webhook host %q resolve: %w", host, err)
+	}
+	for _, ip := range addrs {
+		if isBlockedIP(ip) {
+			return fmt.Errorf("%w: %s -> %s", ErrWebhookBlockedTarget, host, ip)
+		}
+	}
+	return nil
+}
+
+// isBlockedIP reports whether the address belongs to a range we refuse
+// to deliver to. Note: this is a TOCTOU defense — a malicious DNS could
+// flip after validation. For a hardened build, also bind a custom
+// http.Transport.DialContext that re-checks at connect time.
+func isBlockedIP(ip net.IP) bool {
+	if ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() ||
+		ip.IsInterfaceLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
+		return true
+	}
+	if ip4 := ip.To4(); ip4 != nil {
+		// RFC 1918 private ranges + cloud metadata (169.254.169.254 is
+		// already link-local) + CGNAT.
+		_, c10, _ := net.ParseCIDR("10.0.0.0/8")
+		_, c172, _ := net.ParseCIDR("172.16.0.0/12")
+		_, c192, _ := net.ParseCIDR("192.168.0.0/16")
+		_, c100, _ := net.ParseCIDR("100.64.0.0/10")
+		for _, n := range []*net.IPNet{c10, c172, c192, c100} {
+			if n != nil && n.Contains(ip4) {
+				return true
+			}
+		}
+		return false
+	}
+	// IPv6 ULA fc00::/7 + site-local fec0::/10 (deprecated but blocked).
+	_, ula, _ := net.ParseCIDR("fc00::/7")
+	_, sl, _ := net.ParseCIDR("fec0::/10")
+	for _, n := range []*net.IPNet{ula, sl} {
+		if n != nil && n.Contains(ip) {
+			return true
+		}
+	}
+	return false
 }
 
 // Deliver fires the webhook in a goroutine so a slow endpoint can't

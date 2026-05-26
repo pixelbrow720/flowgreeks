@@ -68,14 +68,23 @@ func (i *Issuer) Issue(u User, now time.Time) (string, error) {
 }
 
 // Verify parses + validates a token string. Returns ErrInvalidToken
-// for any failure (malformed, bad sig, expired).
+// for any failure (malformed, bad sig, expired, wrong issuer, wrong alg).
+//
+// Pinned to HS256: accepting any *SigningMethodHMAC would let an
+// attacker downgrade a token signed with HS512 to HS256 (alg-confusion).
+// Issuer "flowgreeks" is also enforced so tokens minted by another
+// service sharing the secret can't authenticate here.
 func (i *Issuer) Verify(token string) (Claims, error) {
-	parsed, err := jwt.ParseWithClaims(token, &Claims{}, func(t *jwt.Token) (any, error) {
-		if _, ok := t.Method.(*jwt.SigningMethodHMAC); !ok {
-			return nil, errors.New("unexpected signing method")
-		}
-		return i.Secret, nil
-	})
+	parsed, err := jwt.ParseWithClaims(token, &Claims{},
+		func(t *jwt.Token) (any, error) {
+			if t.Method != jwt.SigningMethodHS256 {
+				return nil, errors.New("unexpected signing method")
+			}
+			return i.Secret, nil
+		},
+		jwt.WithIssuer("flowgreeks"),
+		jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()}),
+	)
 	if err != nil {
 		return Claims{}, ErrInvalidToken
 	}

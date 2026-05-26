@@ -28,6 +28,16 @@ type RefreshTokenStore interface {
 	Lookup(ctx context.Context, tokenHash []byte) (RefreshToken, error)
 	// Revoke marks the row revoked. Idempotent.
 	Revoke(ctx context.Context, id int64) error
+	// ConsumeForRotation atomically revokes the row matching tokenHash
+	// IF it is still active (not revoked, not expired) at the moment
+	// of the UPDATE. Returns the row pre-revocation on success;
+	// ErrRefreshTokenNotFound when nothing matches; ErrRefreshTokenInactive
+	// when the row exists but was already revoked or expired.
+	//
+	// This is the canonical replay-detection point: two concurrent
+	// /auth/refresh calls with the same token can both pass Lookup,
+	// but only one CAS succeeds here — the loser sees Inactive.
+	ConsumeForRotation(ctx context.Context, tokenHash []byte, now time.Time) (RefreshToken, error)
 	// RevokeAllForUser is used on password change / explicit logout-all.
 	RevokeAllForUser(ctx context.Context, userID int64) error
 	// TouchLastUsed bumps the last_used_at timestamp. Best-effort; a
@@ -101,6 +111,45 @@ func (s *PgRefreshTokenStore) Revoke(ctx context.Context, id int64) error {
 	const q = `UPDATE refresh_tokens SET revoked_at = NOW() WHERE id = $1 AND revoked_at IS NULL`
 	_, err := s.Pool.Exec(ctx, q, id)
 	return err
+}
+
+// ConsumeForRotation is the atomic check-and-revoke replay-defense path.
+// A single UPDATE … WHERE not-revoked AND not-expired RETURNING means
+// only one of N concurrent rotation attempts on the same token wins.
+//
+// Returns:
+//   - the pre-revocation row on success
+//   - ErrRefreshTokenNotFound when no row matches the hash
+//   - ErrRefreshTokenInactive when the row exists but was already
+//     revoked/expired (the loser of a race or a re-use after logout).
+func (s *PgRefreshTokenStore) ConsumeForRotation(ctx context.Context, tokenHash []byte, now time.Time) (RefreshToken, error) {
+	const q = `
+		UPDATE refresh_tokens
+		   SET revoked_at = $2
+		 WHERE token_hash = $1
+		   AND revoked_at IS NULL
+		   AND expires_at > $2
+		RETURNING id, user_id, token_hash, expires_at, revoked_at, created_at, last_used_at
+	`
+	var r RefreshToken
+	err := s.Pool.QueryRow(ctx, q, tokenHash, now).Scan(
+		&r.ID, &r.UserID, &r.TokenHash, &r.ExpiresAt,
+		&r.RevokedAt, &r.CreatedAt, &r.LastUsedAt,
+	)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			// Either the token was never minted, or it was already
+			// revoked/expired — distinguish via a follow-up Lookup.
+			row, lerr := s.Lookup(ctx, tokenHash)
+			if lerr != nil {
+				return RefreshToken{}, ErrRefreshTokenNotFound
+			}
+			_ = row
+			return RefreshToken{}, ErrRefreshTokenInactive
+		}
+		return RefreshToken{}, fmt.Errorf("consume refresh: %w", err)
+	}
+	return r, nil
 }
 
 func (s *PgRefreshTokenStore) RevokeAllForUser(ctx context.Context, userID int64) error {

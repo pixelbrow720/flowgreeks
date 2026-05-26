@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"flowgreeks/internal/alerts"
+	"flowgreeks/internal/auth"
 	"flowgreeks/internal/feed"
 
 	"github.com/go-chi/chi/v5"
@@ -36,6 +37,18 @@ func (h *AlertHandlers) Mount(r chi.Router) {
 	r.Delete("/api/alerts/rules/{id}", h.delete)
 }
 
+// callerUserID resolves the requesting user's id, preferring JWT claims
+// (when auth.Middleware is mounted) over the X-User-ID header. The
+// header path stays as a dev-mode escape hatch but is rejected when
+// the request is in an authenticated scope, so a logged-in user can't
+// spoof someone else's id by setting the header on their browser fetch.
+func callerUserID(r *http.Request) string {
+	if c, ok := auth.FromContext(r.Context()); ok {
+		return strconv.FormatInt(c.UserID, 10)
+	}
+	return r.Header.Get("X-User-ID")
+}
+
 // list serves the rules belonging to the requesting user, paginated.
 //
 // Query params:
@@ -48,7 +61,7 @@ func (h *AlertHandlers) Mount(r chi.Router) {
 // The shape is consistent across pages so a frontend can render
 // "showing 1-25 of 312" without juggling header parsing.
 func (h *AlertHandlers) list(w http.ResponseWriter, r *http.Request) {
-	userID := r.Header.Get("X-User-ID")
+	userID := callerUserID(r)
 	limit := parseQueryInt(r, "limit", 50, 1, 200)
 	offset := parseQueryInt(r, "offset", 0, 0, 1<<31-1)
 	rules, total := h.Engine.ListRulesPage(userID, offset, limit)
@@ -92,7 +105,7 @@ func parseQueryInt(r *http.Request, key string, def, min, max int) int {
 }
 
 func (h *AlertHandlers) upsert(w http.ResponseWriter, r *http.Request) {
-	userID := r.Header.Get("X-User-ID")
+	userID := callerUserID(r)
 	if userID == "" {
 		writeJSONError(w, http.StatusUnauthorized, "missing X-User-ID")
 		return

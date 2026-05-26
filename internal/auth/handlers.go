@@ -220,18 +220,17 @@ func (h *Handlers) refresh(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), LookupTimeout)
 	defer cancel()
-	rec, err := h.RefreshStore.Lookup(ctx, hashRefreshSecret(req.RefreshToken))
+	// Atomic CAS: consume the token (revoke if active) in a single
+	// UPDATE … RETURNING. Two concurrent calls with the same token
+	// can both pass an earlier Lookup, but only one wins this query.
+	rec, err := h.RefreshStore.ConsumeForRotation(ctx, hashRefreshSecret(req.RefreshToken), now)
 	if err != nil {
-		writeErr(w, http.StatusUnauthorized, ErrInvalidToken.Error())
-		return
-	}
-	if !rec.IsActive(now) {
-		writeErr(w, http.StatusUnauthorized, ErrRefreshTokenInactive.Error())
-		return
-	}
-	// Atomically rotate: revoke the presented token, then issue new pair.
-	if err := h.RefreshStore.Revoke(ctx, rec.ID); err != nil {
-		writeErr(w, http.StatusInternalServerError, "revoke: "+err.Error())
+		switch err {
+		case ErrRefreshTokenInactive:
+			writeErr(w, http.StatusUnauthorized, ErrRefreshTokenInactive.Error())
+		default:
+			writeErr(w, http.StatusUnauthorized, ErrInvalidToken.Error())
+		}
 		return
 	}
 	u, err := h.Store.GetUserByID(ctx, rec.UserID)

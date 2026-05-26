@@ -34,25 +34,32 @@ type WSEvent struct {
 }
 
 // LiveHandler serves the /ws/live endpoint.
+//
+// Origins must be set explicitly. An empty Origins list means "deny
+// any cross-origin upgrade" so a logged-in user visiting a malicious
+// site can't have JS open a WS to /ws/live and exfiltrate live state.
+// To run a same-origin dev server (frontend served by the api itself),
+// the upgrade still succeeds because Accept skips the Origin check
+// when Origin == Host. To allow a separate dev origin (e.g. Next.js
+// on :3000), set Origins explicitly via API_CORS_ORIGINS.
 type LiveHandler struct {
 	Broker  *Broker
 	Cache   *Cache
 	Log     *slog.Logger
-	Origins []string // allowed CORS origins; empty = allow all (dev)
+	Origins []string
 }
 
 // ServeHTTP upgrades the connection and runs the read+write loops.
 func (h *LiveHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	acceptOpts := &websocket.AcceptOptions{}
-	if len(h.Origins) > 0 {
-		acceptOpts.OriginPatterns = h.Origins
-	} else {
-		acceptOpts.InsecureSkipVerify = true
+	acceptOpts := &websocket.AcceptOptions{
+		// Empty -> coder/websocket only allows same-origin upgrades.
+		// Non-empty -> match against this allowlist (supports glob).
+		OriginPatterns: h.Origins,
 	}
 
 	c, err := websocket.Accept(w, r, acceptOpts)
 	if err != nil {
-		h.Log.Warn("ws accept failed", "err", err)
+		h.Log.Warn("ws accept failed", "err", err, "origin", r.Header.Get("Origin"))
 		return
 	}
 	defer c.CloseNow()

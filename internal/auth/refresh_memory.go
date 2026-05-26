@@ -56,6 +56,28 @@ func (s *MemoryRefreshTokenStore) Revoke(_ context.Context, id int64) error {
 	return nil
 }
 
+// ConsumeForRotation matches the Pg semantics: atomic CAS-style consume.
+// Implementation is trivial under our single mutex — production-correct
+// because we hold the lock across check + write.
+func (s *MemoryRefreshTokenStore) ConsumeForRotation(_ context.Context, hash []byte, now time.Time) (RefreshToken, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.rows {
+		if !equalBytes(s.rows[i].TokenHash, hash) {
+			continue
+		}
+		// Found row; decide active vs inactive at this instant.
+		if s.rows[i].RevokedAt != nil || !now.Before(s.rows[i].ExpiresAt) {
+			return RefreshToken{}, ErrRefreshTokenInactive
+		}
+		pre := s.rows[i]
+		t := now
+		s.rows[i].RevokedAt = &t
+		return pre, nil
+	}
+	return RefreshToken{}, ErrRefreshTokenNotFound
+}
+
 func (s *MemoryRefreshTokenStore) RevokeAllForUser(_ context.Context, userID int64) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
