@@ -81,8 +81,15 @@ func main() {
 	r.Get("/health", healthHandler)
 	r.Method(http.MethodGet, "/metrics", promhttp.Handler())
 
+	// Auth issuer is set up first so we can decide whether protected
+	// routes get gated. JWT_SECRET present + AUTH_ENABLED=true → gate
+	// the mutating + user-scoped surface. JWT_SECRET present alone
+	// (AUTH_ENABLED=false) → /auth/* works for development but no
+	// gating is applied. JWT_SECRET missing → no auth at all.
+	authPool, authIssuer := setupAuth(rootCtx, cfg, log, r)
+
 	handlers := &api.Handlers{Cache: cache, Broker: broker}
-	handlers.Mount(r)
+	handlers.MountPublic(r)
 
 	// Alerts engine: subscribes to state.>, evaluates rules, delivers
 	// triggers to the broker as StateKindAlert (so /ws/live carries
@@ -93,27 +100,20 @@ func main() {
 		log.Error("alerts subscribe failed", "err", err)
 		os.Exit(1)
 	}
-	(&api.AlertHandlers{Engine: alertEng}).Mount(r)
 
-	// Auth: opt-in via AUTH_ENABLED=true. Mounts /auth/{signup,login,me}
-	// when JWT_SECRET is configured. Routes that should be gated wrap
-	// with auth.Middleware(issuer) — wiring left for the frontend
-	// integration milestone.
-	if cfg.Auth.JWTSecret != "" {
-		pool, err := pgxpool.New(rootCtx, cfg.Postgres.DSN())
-		if err != nil {
-			log.Warn("auth: postgres connect failed; /auth disabled", "err", err)
-		} else {
-			authIssuer := auth.NewIssuer(cfg.Auth.JWTSecret)
-			authStore := auth.NewPgStore(pool)
-			authH := &auth.Handlers{Store: authStore, Issuer: authIssuer}
-			authH.Mount(r)
-			r.With(auth.Middleware(authIssuer)).Get("/auth/me", authH.MeHandler())
-			log.Info("auth wired", "enabled_gate", cfg.Auth.Enabled)
-		}
+	// Protected surface: simulate, alerts CRUD, backtest run. When
+	// auth gating is on, every route inside this group requires a
+	// valid bearer token.
+	protected := chi.NewRouter()
+	if cfg.Auth.Enabled && authIssuer != nil {
+		protected.Use(auth.Middleware(authIssuer))
+		log.Info("auth gate ON — /api/simulate, /api/alerts, /api/backtest require Bearer token")
 	} else {
-		log.Info("auth disabled (no JWT_SECRET set)")
+		log.Info("auth gate OFF — protected routes are open")
 	}
+	handlers.MountProtected(protected)
+	(&api.AlertHandlers{Engine: alertEng}).Mount(protected)
+	r.Mount("/", protected)
 
 	live := &api.LiveHandler{
 		Broker:  broker,
@@ -136,14 +136,15 @@ func main() {
 
 	// Backtest endpoint — requires Postgres for the historical
 	// dealer_state_1s table compute writes. If Postgres is down at
-	// boot, the route 503s but the rest of the api stays up.
+	// boot, the route 503s but the rest of the api stays up. Mounted
+	// inside the protected group so AUTH_ENABLED=true gates it too.
 	if pool, err := pgxpool.New(rootCtx, cfg.Postgres.DSN()); err == nil {
 		pingCtx, cancel := context.WithTimeout(rootCtx, 5*time.Second)
 		if pingErr := pool.Ping(pingCtx); pingErr != nil {
 			log.Warn("backtest: postgres ping failed; /api/backtest/run disabled", "err", pingErr)
 			pool.Close()
 		} else {
-			(&api.BacktestHandlers{Pool: pool}).Mount(r)
+			(&api.BacktestHandlers{Pool: pool}).Mount(protected)
 			go func() {
 				<-rootCtx.Done()
 				pool.Close()
@@ -154,6 +155,8 @@ func main() {
 	} else {
 		log.Warn("backtest: postgres connect failed; /api/backtest/run disabled", "err", err)
 	}
+
+	_ = authPool // pool lifetime tied to rootCtx via setupAuth's goroutine
 
 	srv := &http.Server{
 		Addr:              cfg.API.ListenAddr,
@@ -196,6 +199,40 @@ func healthHandler(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write([]byte(`{"status":"ok","service":"api"}`))
+}
+
+// setupAuth mounts /auth/{signup,login,me} and returns the issuer +
+// pgxpool when JWT_SECRET is configured + Postgres is reachable.
+// Returns nils if anything fails — the api binary stays up without
+// the auth surface in that case. The pool's lifetime is tied to ctx.
+func setupAuth(ctx context.Context, cfg *config.Config, log *slog.Logger, r chi.Router) (*pgxpool.Pool, *auth.Issuer) {
+	if cfg.Auth.JWTSecret == "" {
+		log.Info("auth disabled (no JWT_SECRET set)")
+		return nil, nil
+	}
+	pool, err := pgxpool.New(ctx, cfg.Postgres.DSN())
+	if err != nil {
+		log.Warn("auth: postgres connect failed; /auth disabled", "err", err)
+		return nil, nil
+	}
+	pingCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if err := pool.Ping(pingCtx); err != nil {
+		log.Warn("auth: postgres ping failed; /auth disabled", "err", err)
+		pool.Close()
+		return nil, nil
+	}
+	go func() {
+		<-ctx.Done()
+		pool.Close()
+	}()
+	issuer := auth.NewIssuer(cfg.Auth.JWTSecret)
+	store := auth.NewPgStore(pool)
+	h := &auth.Handlers{Store: store, Issuer: issuer}
+	h.Mount(r)
+	r.With(auth.Middleware(issuer)).Get("/auth/me", h.MeHandler())
+	log.Info("auth wired", "enabled_gate", cfg.Auth.Enabled)
+	return pool, issuer
 }
 
 // setupReplayManager wires the dependencies a replay session needs:
