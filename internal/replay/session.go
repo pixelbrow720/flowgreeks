@@ -54,18 +54,27 @@ type Session struct {
 	pub    Publisher
 	log    *slog.Logger
 
-	speed    atomic.Uint64 // float64 bits
-	paused   atomic.Bool
-	stopped  atomic.Bool
+	speed   atomic.Uint64 // float64 bits
+	paused  atomic.Bool
+	stopped atomic.Bool
 
 	statusMu sync.RWMutex
 	status   SessionStatus
 
-	subsMu  sync.Mutex
-	subs    map[*sessionSubscriber]struct{}
+	subsMu sync.Mutex
+	subs   map[*sessionSubscriber]struct{}
 
-	cancel context.CancelFunc
-	done   chan struct{}
+	// cancelMu guards cancel. Run writes; Stop reads. Without this lock
+	// Stop arriving before Run has stored its cancel func would be
+	// silently dropped (the ctx-cancel never fires, the loop keeps
+	// publishing until the parent ctx tells it to quit).
+	cancelMu sync.Mutex
+	cancel   context.CancelFunc
+
+	// doneOnce gates close(done) so an accidental double Run can't
+	// panic on close-of-closed-channel.
+	doneOnce sync.Once
+	done     chan struct{}
 }
 
 type sessionSubscriber struct {
@@ -181,8 +190,11 @@ func (s *Session) Stop() {
 	if s.stopped.Swap(true) {
 		return
 	}
-	if s.cancel != nil {
-		s.cancel()
+	s.cancelMu.Lock()
+	cancel := s.cancel
+	s.cancelMu.Unlock()
+	if cancel != nil {
+		cancel()
 	}
 	s.updateStatus(func(st *SessionStatus) {
 		if st.State != SessionFinished && st.State != SessionFailed {
@@ -195,14 +207,23 @@ func (s *Session) Stop() {
 // the session is stopped, or ctx is cancelled. Should be invoked once
 // per session, typically in its own goroutine.
 func (s *Session) Run(parent context.Context) error {
-	defer close(s.done)
+	defer s.doneOnce.Do(func() { close(s.done) })
 	if s.stopped.Load() {
 		return errors.New("session already stopped")
 	}
 
 	ctx, cancel := context.WithCancel(parent)
-	s.cancel = cancel
 	defer cancel()
+	s.cancelMu.Lock()
+	s.cancel = cancel
+	s.cancelMu.Unlock()
+
+	// Stop() may have raced this assignment — re-check after publishing
+	// the cancel func so a Stop that arrived just before sees the
+	// updated pointer (but did not invoke ours), short-circuit instead.
+	if s.stopped.Load() {
+		return nil
+	}
 
 	s.updateStatus(func(st *SessionStatus) {
 		if st.State == SessionIdle {
