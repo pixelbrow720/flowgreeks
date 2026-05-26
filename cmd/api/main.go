@@ -74,6 +74,32 @@ func main() {
 		os.Exit(1)
 	}
 
+	// Single shared pgxpool. auth, replay, and backtest all hit the
+	// same Postgres so independent pools just stack default
+	// MaxConns=4×CPU connections × 3 = wasted limits without any
+	// isolation benefit. Pool tuning lives in config.PostgresConfig.
+	// Best-effort: if Postgres is unreachable at boot, dependent
+	// surfaces (/auth/*, /ws/replay, /api/backtest/run) degrade
+	// individually; the rest of the api stays up.
+	var sharedPool *pgxpool.Pool
+	if pool, err := pgxpool.New(rootCtx, cfg.Postgres.DSN()); err == nil {
+		pingCtx, pingCancel := context.WithTimeout(rootCtx, 5*time.Second)
+		if pingErr := pool.Ping(pingCtx); pingErr != nil {
+			log.Warn("postgres ping failed; auth/replay/backtest disabled", "err", pingErr)
+			pool.Close()
+		} else {
+			sharedPool = pool
+			go func() {
+				<-rootCtx.Done()
+				pool.Close()
+			}()
+			log.Info("postgres pool ready", "dsn_host", cfg.Postgres.Host)
+		}
+		pingCancel()
+	} else {
+		log.Warn("postgres connect failed; auth/replay/backtest disabled", "err", err)
+	}
+
 	r := chi.NewRouter()
 	r.Use(middleware.RequestID)
 	r.Use(middleware.RealIP)
@@ -93,7 +119,7 @@ func main() {
 	// the mutating + user-scoped surface. JWT_SECRET present alone
 	// (AUTH_ENABLED=false) → /auth/* works for development but no
 	// gating is applied. JWT_SECRET missing → no auth at all.
-	authPool, authIssuer := setupAuth(rootCtx, cfg, log, r)
+	authIssuer := setupAuth(rootCtx, cfg, log, r, sharedPool)
 
 	handlers := &api.Handlers{Cache: cache, Broker: broker}
 	handlers.MountPublic(r)
@@ -130,10 +156,10 @@ func main() {
 	}
 	r.Method(http.MethodGet, "/ws/live", live)
 
-	// Replay WS handler — best-effort. If Postgres or the replay
-	// publisher fail to construct, the rest of the api stays up; only
-	// /ws/replay returns 503.
-	if mgr := setupReplayManager(rootCtx, cfg, log); mgr != nil {
+	// Replay WS handler — best-effort. If the shared pool is missing
+	// or the publisher fails to construct, the rest of the api stays
+	// up; only /ws/replay returns 503.
+	if mgr := setupReplayManager(rootCtx, cfg, log, sharedPool); mgr != nil {
 		rh := &replay.WSHandler{Manager: mgr, Log: log}
 		r.Method(http.MethodGet, "/ws/replay/*", rh)
 		log.Info("replay manager ready")
@@ -142,28 +168,14 @@ func main() {
 	}
 
 	// Backtest endpoint — requires Postgres for the historical
-	// dealer_state_1s table compute writes. If Postgres is down at
-	// boot, the route 503s but the rest of the api stays up. Mounted
-	// inside the protected group so AUTH_ENABLED=true gates it too.
-	if pool, err := pgxpool.New(rootCtx, cfg.Postgres.DSN()); err == nil {
-		pingCtx, cancel := context.WithTimeout(rootCtx, 5*time.Second)
-		if pingErr := pool.Ping(pingCtx); pingErr != nil {
-			log.Warn("backtest: postgres ping failed; /api/backtest/run disabled", "err", pingErr)
-			pool.Close()
-		} else {
-			(&api.BacktestHandlers{Pool: pool}).Mount(protected)
-			go func() {
-				<-rootCtx.Done()
-				pool.Close()
-			}()
-			log.Info("backtest endpoint mounted")
-		}
-		cancel()
+	// dealer_state_1s table compute writes. Mounted inside the
+	// protected group so AUTH_ENABLED=true gates it too.
+	if sharedPool != nil {
+		(&api.BacktestHandlers{Pool: sharedPool}).Mount(protected)
+		log.Info("backtest endpoint mounted")
 	} else {
-		log.Warn("backtest: postgres connect failed; /api/backtest/run disabled", "err", err)
+		log.Warn("backtest disabled (no postgres pool)")
 	}
-
-	_ = authPool // pool lifetime tied to rootCtx via setupAuth's goroutine
 
 	srv := &http.Server{
 		Addr:              cfg.API.ListenAddr,
@@ -331,31 +343,18 @@ func readinessHandlerFor(natsCheck func() (bool, string),
 	return readinessHandlerForState(nil, natsCheck, postgresCheck)
 }
 
-// setupAuth mounts /auth/{signup,login,me} and returns the issuer +
-// pgxpool when JWT_SECRET is configured + Postgres is reachable.
-// Returns nils if anything fails — the api binary stays up without
-// the auth surface in that case. The pool's lifetime is tied to ctx.
-func setupAuth(ctx context.Context, cfg *config.Config, log *slog.Logger, r chi.Router) (*pgxpool.Pool, *auth.Issuer) {
+// setupAuth mounts /auth/{signup,login,me} when JWT_SECRET is set and
+// the shared pool is healthy. Returns the issuer (or nil when auth is
+// disabled). Pool lifetime is owned by main; setupAuth doesn't close it.
+func setupAuth(ctx context.Context, cfg *config.Config, log *slog.Logger, r chi.Router, pool *pgxpool.Pool) *auth.Issuer {
 	if cfg.Auth.JWTSecret == "" {
 		log.Info("auth disabled (no JWT_SECRET set)")
-		return nil, nil
+		return nil
 	}
-	pool, err := pgxpool.New(ctx, cfg.Postgres.DSN())
-	if err != nil {
-		log.Warn("auth: postgres connect failed; /auth disabled", "err", err)
-		return nil, nil
+	if pool == nil {
+		log.Warn("auth disabled (no postgres pool)")
+		return nil
 	}
-	pingCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	if err := pool.Ping(pingCtx); err != nil {
-		log.Warn("auth: postgres ping failed; /auth disabled", "err", err)
-		pool.Close()
-		return nil, nil
-	}
-	go func() {
-		<-ctx.Done()
-		pool.Close()
-	}()
 	issuer := auth.NewIssuer(cfg.Auth.JWTSecret)
 	store := auth.NewPgStore(pool)
 	refreshStore := auth.NewPgRefreshTokenStore(pool)
@@ -376,37 +375,27 @@ func setupAuth(ctx context.Context, cfg *config.Config, log *slog.Logger, r chi.
 		"access_ttl", auth.AccessTokenTTL.String(),
 		"refresh_ttl", auth.RefreshTokenTTL.String(),
 	)
-	return pool, issuer
+	return issuer
 }
 
 // setupReplayManager wires the dependencies a replay session needs:
-// pgxpool for the historical reader and a bus.Publisher to re-emit
-// ticks onto the same NATS subjects compute consumes from. Returns
-// nil if either dependency fails — the api binary stays up without
-// the replay surface in that case.
-func setupReplayManager(ctx context.Context, cfg *config.Config, log *slog.Logger) *replay.Manager {
-	pool, err := pgxpool.New(ctx, cfg.Postgres.DSN())
-	if err != nil {
-		log.Warn("replay: postgres connect failed", "err", err)
-		return nil
-	}
-	pingCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	if err := pool.Ping(pingCtx); err != nil {
-		log.Warn("replay: postgres ping failed", "err", err)
-		pool.Close()
+// the shared pgxpool for the historical reader and a bus.Publisher to
+// re-emit ticks onto the same NATS subjects compute consumes from.
+// Returns nil if either dependency is missing — the api binary stays
+// up without the replay surface in that case. Pool lifetime is owned
+// by main; the publisher's Close runs on ctx done.
+func setupReplayManager(ctx context.Context, cfg *config.Config, log *slog.Logger, pool *pgxpool.Pool) *replay.Manager {
+	if pool == nil {
 		return nil
 	}
 	pub, err := bus.NewPublisher(ctx, cfg.NATS.URL)
 	if err != nil {
 		log.Warn("replay: nats publisher init failed", "err", err)
-		pool.Close()
 		return nil
 	}
 	go func() {
 		<-ctx.Done()
 		_ = pub.Close()
-		pool.Close()
 	}()
 
 	rd := replay.NewReader(pool)
