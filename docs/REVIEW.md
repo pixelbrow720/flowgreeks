@@ -101,10 +101,19 @@ User-driven follow-up after the deep review. Closes structural gaps the review l
 
 Still open (deferred to post-Databento-unlock or post-launch):
 
+- ~~`ws_stress` wired into a nightly CI gate~~ — ✅ landed in `cde848e` (`.github/workflows/nightly.yml`, three escalating tiers up to 1000c/60s).
 - Race detector locally — no `gcc` on Windows host. CI's `test.yml` `build` job runs `go test -race ./...` on every PR.
-- `ws_stress` wired into a nightly CI gate — needs a long-running api in the runner; documented but not landed.
 - External pentest — recommended pre-public-launch.
 - DPI / Charm / Pin calibration vs realised 0DTE flow — needs OPRA unlock for ground truth.
+
+## Backstop layer (post-2026-05-27)
+
+Defense-in-depth on top of the per-IP rate limiter — for distributed credential-stuffing that rotates IPs.
+
+| # | Finding | Status |
+|---|---|---|
+| B1 | Per-IP rate limit alone doesn't stop a botnet rotating IPs across attempts on the same email | ✅ `3065252` — account lockout (migration 0007). 10 consecutive failures → 15min lock; `429 Retry-After`; even correct password refused during lock window. Audit `login.locked_trip` + `login.locked_out` at WARN. |
+| B2 | Databento client coverage at ~14% | ✅ `a7b8a78` — offline tests for `dbnFixedString`, `resolveSymbol` malformed inputs, `parseFutureSymbol` NQ→NDX, `convertCmbp1`, `bootstrapDataset` guard clauses. Coverage now 23%. Live-stream paths still need OPRA. |
 
 ## Files reviewed
 
@@ -127,7 +136,8 @@ The pattern is reusable. Spawn four `Explore` agents in parallel against the sam
 
 ---
 
-**Last updated:** 2026-05-27 (hardening pass)
+**Last updated:** 2026-05-27 (backstop layer)
 **Original review:** 2026-05-26 (deep-review-pass-1)
-**Total findings:** 30 deep-review + 5 hardening (23 fixed, 2 partially, 10 deferred / won't-fix)
-**Commits:** `5ec2a0c`, `b3748e7`, `d95d599`, `8ba94ee`, `864f330`, `b8a12cc`, `9793e43`, `4100e7f`, `3b1358a`, `afb7831`, `91a5dab`
+**Hardening pass:** 2026-05-27
+**Total findings:** 30 deep-review + 5 hardening + 2 backstop (25 fixed, 2 partially, 10 deferred / won't-fix)
+**Commits:** `5ec2a0c`, `b3748e7`, `d95d599`, `8ba94ee`, `864f330`, `b8a12cc`, `9793e43`, `4100e7f`, `3b1358a`, `afb7831`, `91a5dab`, `3065252`, `cde848e`, `a7b8a78`

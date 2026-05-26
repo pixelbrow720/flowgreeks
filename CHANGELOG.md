@@ -141,6 +141,17 @@ User-driven hardening pass closing the gaps the deep review left open. Goal: mov
 **Coverage:**
 
 - New `internal/store/state_writer_test.go` covers the offline lifecycle paths exposed by the deep-review redesign: buffer-full backpressure, write-after-close rejection, `closeOnce` guard against close-of-closed under concurrent Close, single-Run guard via `running.CompareAndSwap`, `derefF` nil-safety. Doesn't need a real pgxpool. (`91a5dab`)
+- New databento offline tests: `dbnFixedString` trim cases, `resolveSymbol` malformed-input rejection, `parseFutureSymbol` NQ→NDX path, `convertCmbp1` (OPRA consolidated quote) round-trip, `bootstrapDataset` guard clauses. Coverage on `internal/feed/databento` climbs from ~14% to 23% — remaining gap is live-stream paths waiting on OPRA unlock. (`a7b8a78`)
+
+### Defense-in-depth follow-up (post-2026-05-27)
+
+Backstop layer for the per-IP rate limiter — addresses distributed credential-stuffing where each attempt rotates IPs.
+
+- **Account lockout** (migration 0007) — 10 consecutive failed logins lock the account for 15 minutes. `users.failed_login_count` + `users.locked_until` columns; lock is a wall-clock timestamp so it auto-expires without a sweeper job. Successful login resets both. Locked accounts get `429 Too Many Requests` + `Retry-After`; **even the correct password is refused during the lock window** — the canonical attacker-defense behavior, since a guess after the lock tripped is the exact case we're protecting against. New audit kinds `auth.login.locked_trip` (just got locked) + `auth.login.locked_out` (already-locked attempt blocked), both at WARN level. (`3065252`)
+
+### Continuous load testing
+
+- **Nightly `ws_stress` CI workflow** — `.github/workflows/nightly.yml` runs at 03:00 UTC + on-demand via `workflow_dispatch`. Brings up `docker compose --profile demo`, polls `/health/ready`, then runs three escalating tiers: 100c/30s smoke → 500c/60s soak → 1000c/60s target (matches launch-readiness goal). Each tier exits non-zero if the api couldn't sustain the load. On failure: dumps `/metrics` tail + recent compose logs. Closes the `ws_stress not yet a CI gate` deferred note. (`cde848e`)
 
 ### Hot-path benchmarks (zero-alloc)
 
@@ -163,8 +174,7 @@ User-driven hardening pass closing the gaps the deep review left open. Goal: mov
 
 - **Frontend (M5)** — separate shadcn track owned by user (`flowgreeks-mockup/mockup2/`)
 - **Stripe billing (M6)**
-- **`scripts/ws_stress` not yet a CI gate** — would require a long-running api in the runner; documented as nightly-job candidate
-- **CSRF token** — REST is bearer-token only today, so dampnpact is low. Required iff frontend ever switches to cookie sessions.
+- **CSRF token** — REST is bearer-token only today, so impact is low. Required iff frontend ever switches to cookie sessions.
 - **Backfill execute path** — skeleton only; needs Databento unlock to wire `dbn_hist.GetRange`
 - **Live OPRA verification** — Databento account locked since the bootstrap-debug session, support unlock required. GLBX.MDP3 (futures) end-to-end already verified.
 - **DPI / Charm Clock / Pin Probability calibration** — math is correct, but weight + threshold values are intuition-based. Needs backtest validation against historical 0DTE realisations once OPRA is live.

@@ -14,11 +14,15 @@
 
 **Phase:** M0–M9 backend + post-M9 hardening (A–H) + observability + production-readiness pass + deep review + production-proven hardening — **✅ COMPLETE**
 
-**Last session:** 2026-05-27 — User-driven hardening pass on top of the deep review. Closed 5 of the gaps the review flagged as deferred-but-doable: refresh-token reuse detection (family revocation), audit log for auth + alert events, per-user rate limit on the protected REST surface, deep-OTM IV solver auto-widen, synthetic generator strike recentre. Added staticcheck + govulncheck CI job, bumped protobuf to clear GO-2024-2611, added offline `StateWriter` lifecycle tests. 4 new commits on top of the deep-review series.
+**Last session:** 2026-05-27 — User-driven hardening pass on top of the deep review, then "kelarkan semuanya" extension. Closed every doable gap from the deep-review deferred pile + added two backstop layers (account lockout, nightly ws_stress CI). Now sitting at 23 fixed deep-review findings + 7 hardening commits.
 
 **Latest commit head:**
 
 ```
+a7b8a78 test(databento): cover dbnFixedString + resolveSymbol edge cases
+cde848e ci: nightly ws_stress against demo stack
+3065252 feat(auth): account lockout after repeated failed logins
+8fd6c31 docs: hardening-pass sweep + HANDOFF.md for next session
 91a5dab test(store): cover StateWriter lifecycle paths offline
 afb7831 fix: deep-OTM IV widen + synth recenter + bump protobuf + CI security
 3b1358a feat(api): per-user rate limit on protected surface + alert audit
@@ -125,6 +129,12 @@ Closing the structural gaps the deep review left deferred. Goal: move from "stru
 - ✅ **Synthetic generator strike recentre** — `strikeFor` anchors on `g.Spot()` (current) instead of `cfg.Spot` (initial), so long-running synth keeps emitting strikes around live ATM. (`afb7831`)
 - ✅ **CI security job** — `staticcheck` + `govulncheck` on every PR. Bumped `google.golang.org/protobuf` 1.32.0 → 1.36.11 to clear `GO-2024-2611`. Cleared dead-code findings (`backtest.closeTrade`, `replay.formatSessionID`, test-only `recordingPub.failOn`). (`afb7831`)
 - ✅ **`internal/store/state_writer_test.go`** — offline lifecycle tests covering buffer-full backpressure, post-close-write rejection, `closeOnce` close-of-closed guard under concurrent Close, single-Run guard via `running.CompareAndSwap`, `derefF` nil-safety. No live pgxpool needed. (`91a5dab`)
+
+**Backstop / continuous-load layer (post-2026-05-27, late session):**
+
+- ✅ **Account lockout** (migration 0007) — `users.failed_login_count` + `users.locked_until`. 10 consecutive fails → 15min lock; even correct password refused during the lock window. New audit kinds `auth.login.locked_trip` + `auth.login.locked_out` at WARN. Defense-in-depth above the per-IP RateLimiter — covers distributed credential-stuffing rotating IPs against the same email. (`3065252`)
+- ✅ **Nightly ws_stress CI** — `.github/workflows/nightly.yml` runs at 03:00 UTC + on-demand via `workflow_dispatch`. Three escalating tiers: 100c/30s smoke → 500c/60s soak → 1000c/60s target. Brings up `docker compose --profile demo`, fails the workflow if any tier can't sustain load, dumps `/metrics` + logs on failure. (`cde848e`)
+- ✅ **Databento offline coverage** — `dbnFixedString` trim cases, `resolveSymbol` malformed-input rejection, `parseFutureSymbol` NQ→NDX path, `convertCmbp1` (OPRA consolidated quote) round-trip, `bootstrapDataset` guard clauses. Coverage on `internal/feed/databento` now 23% (live-stream paths still need OPRA). (`a7b8a78`)
 
 **Backend test surface:**
 
