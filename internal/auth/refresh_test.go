@@ -67,6 +67,35 @@ func (s *fakeUserStore) GetUserByID(_ context.Context, id int64) (User, error) {
 
 func (s *fakeUserStore) TouchLastLogin(_ context.Context, _ int64) error { return nil }
 
+func (s *fakeUserStore) RecordLoginFailure(_ context.Context, id int64, now time.Time) (int, *time.Time, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	u, ok := s.users[id]
+	if !ok {
+		return 0, nil, ErrUserNotFound
+	}
+	u.FailedLoginCount++
+	if u.FailedLoginCount >= LockoutThreshold {
+		lock := now.Add(LockoutDuration)
+		u.LockedUntil = &lock
+	}
+	s.users[id] = u
+	return u.FailedLoginCount, u.LockedUntil, nil
+}
+
+func (s *fakeUserStore) RecordLoginSuccess(_ context.Context, id int64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	u, ok := s.users[id]
+	if !ok {
+		return ErrUserNotFound
+	}
+	u.FailedLoginCount = 0
+	u.LockedUntil = nil
+	s.users[id] = u
+	return nil
+}
+
 // build wires a chi router with the auth handlers using in-memory stores.
 func build(t *testing.T) (*chi.Mux, *Handlers, *fakeUserStore, *MemoryRefreshTokenStore) {
 	t.Helper()

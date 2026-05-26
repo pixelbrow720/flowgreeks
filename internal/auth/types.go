@@ -42,14 +42,33 @@ func (t Tier) String() string {
 // User is the persisted account record. PasswordHash is a bcrypt digest;
 // callers must never see the plaintext beyond the signup/login boundary.
 type User struct {
-	ID           int64
-	Email        string
-	PasswordHash string
-	Tier         Tier
-	CreatedAt    time.Time
-	UpdatedAt    time.Time
-	LastLoginAt  *time.Time
+	ID                int64
+	Email             string
+	PasswordHash      string
+	Tier              Tier
+	CreatedAt         time.Time
+	UpdatedAt         time.Time
+	LastLoginAt       *time.Time
+	FailedLoginCount  int
+	LockedUntil       *time.Time
 }
+
+// IsLocked reports whether the account is currently in a lockout
+// window. Caller is expected to compare against wall-clock now to
+// avoid trusting clock skew across replicas.
+func (u User) IsLocked(now time.Time) bool {
+	return u.LockedUntil != nil && now.Before(*u.LockedUntil)
+}
+
+// LockoutThreshold is the number of consecutive failed login attempts
+// before the account is locked. Tuned for "real human typo" tolerance:
+// a fast attacker hits this in <1s, a forgetful user has plenty of room.
+const LockoutThreshold = 10
+
+// LockoutDuration is how long an account stays locked after the
+// threshold is crossed. Short enough that a real user can wait; long
+// enough that a credential-stuffing attacker bails.
+const LockoutDuration = 15 * time.Minute
 
 // Errors surfaced to handlers.
 var (
@@ -61,4 +80,5 @@ var (
 	ErrInvalidToken         = errors.New("auth: invalid or expired token")
 	ErrRefreshTokenNotFound = errors.New("auth: refresh token not found")
 	ErrRefreshTokenInactive = errors.New("auth: refresh token revoked or expired")
+	ErrAccountLocked        = errors.New("auth: account temporarily locked due to repeated failures")
 )

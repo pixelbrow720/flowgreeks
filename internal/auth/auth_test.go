@@ -73,6 +73,35 @@ func (s *fakeStore) TouchLastLogin(_ context.Context, id int64) error {
 	return ErrUserNotFound
 }
 
+func (s *fakeStore) RecordLoginFailure(_ context.Context, id int64, now time.Time) (int, *time.Time, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, u := range s.rows {
+		if u.ID == id {
+			u.FailedLoginCount++
+			if u.FailedLoginCount >= LockoutThreshold {
+				lock := now.Add(LockoutDuration)
+				u.LockedUntil = &lock
+			}
+			return u.FailedLoginCount, u.LockedUntil, nil
+		}
+	}
+	return 0, nil, ErrUserNotFound
+}
+
+func (s *fakeStore) RecordLoginSuccess(_ context.Context, id int64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, u := range s.rows {
+		if u.ID == id {
+			u.FailedLoginCount = 0
+			u.LockedUntil = nil
+			return nil
+		}
+	}
+	return ErrUserNotFound
+}
+
 func TestHashAndVerify(t *testing.T) {
 	if _, err := HashPassword("short"); err != ErrPasswordTooShort {
 		t.Errorf("expected ErrPasswordTooShort, got %v", err)
@@ -268,4 +297,88 @@ func TestSignupBadEmailAndPassword(t *testing.T) {
 		t.Errorf("short pwd expected 400, got %d", resp.StatusCode)
 	}
 	resp.Body.Close()
+}
+
+// TestLogin_AccountLockoutAfterRepeatedFails confirms that hammering
+// the wrong password locks the account after LockoutThreshold attempts
+// and that subsequent attempts (even with the correct password) are
+// rejected with 429 + Retry-After until the lock window expires.
+func TestLogin_AccountLockoutAfterRepeatedFails(t *testing.T) {
+	store := newFakeStore()
+	iss := NewIssuer("s")
+	h := &Handlers{Store: store, Issuer: iss}
+	srv := serve(t, h, iss)
+	defer srv.Close()
+
+	// Seed account.
+	body, _ := json.Marshal(credentials{Email: "victim@x.com", Password: "supersecret"})
+	resp, _ := http.Post(srv.URL+"/auth/signup", "application/json", bytes.NewReader(body))
+	resp.Body.Close()
+
+	// Hit the wrong password LockoutThreshold times.
+	bad, _ := json.Marshal(credentials{Email: "victim@x.com", Password: "wrong-pwd"})
+	for i := 0; i < LockoutThreshold; i++ {
+		resp, _ = http.Post(srv.URL+"/auth/login", "application/json", bytes.NewReader(bad))
+		if resp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("attempt %d expected 401, got %d", i+1, resp.StatusCode)
+		}
+		resp.Body.Close()
+	}
+
+	// One more bad attempt — must now be 429 (locked).
+	resp, _ = http.Post(srv.URL+"/auth/login", "application/json", bytes.NewReader(bad))
+	if resp.StatusCode != http.StatusTooManyRequests {
+		t.Errorf("post-lock attempt expected 429, got %d", resp.StatusCode)
+	}
+	if resp.Header.Get("Retry-After") == "" {
+		t.Error("Retry-After header missing on 429")
+	}
+	resp.Body.Close()
+
+	// Even the CORRECT password must be locked out — this is the
+	// canonical attacker-defense behavior. They guessed the password
+	// after the lock tripped; we still refuse until the window passes.
+	resp, _ = http.Post(srv.URL+"/auth/login", "application/json", bytes.NewReader(body))
+	if resp.StatusCode != http.StatusTooManyRequests {
+		t.Errorf("correct password during lock expected 429, got %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+}
+
+// TestLogin_SuccessClearsFailureCounter confirms a good password reset
+// the failure tally so a forgetful real user never accidentally trips
+// the lock across normal use.
+func TestLogin_SuccessClearsFailureCounter(t *testing.T) {
+	store := newFakeStore()
+	iss := NewIssuer("s")
+	h := &Handlers{Store: store, Issuer: iss}
+	srv := serve(t, h, iss)
+	defer srv.Close()
+
+	good, _ := json.Marshal(credentials{Email: "ok@x.com", Password: "supersecret"})
+	resp, _ := http.Post(srv.URL+"/auth/signup", "application/json", bytes.NewReader(good))
+	resp.Body.Close()
+
+	// 9 fails (one short of threshold).
+	bad, _ := json.Marshal(credentials{Email: "ok@x.com", Password: "wrong-pwd"})
+	for i := 0; i < LockoutThreshold-1; i++ {
+		resp, _ = http.Post(srv.URL+"/auth/login", "application/json", bytes.NewReader(bad))
+		resp.Body.Close()
+	}
+
+	// Successful login resets the count.
+	resp, _ = http.Post(srv.URL+"/auth/login", "application/json", bytes.NewReader(good))
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("good login expected 200, got %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	// Now 9 more bad attempts must NOT lock.
+	for i := 0; i < LockoutThreshold-1; i++ {
+		resp, _ = http.Post(srv.URL+"/auth/login", "application/json", bytes.NewReader(bad))
+		if resp.StatusCode != http.StatusUnauthorized {
+			t.Errorf("attempt %d expected 401, got %d", i+1, resp.StatusCode)
+		}
+		resp.Body.Close()
+	}
 }

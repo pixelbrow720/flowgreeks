@@ -130,6 +130,7 @@ func (h *Handlers) login(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), LookupTimeout)
 	defer cancel()
+	now := h.now()
 	u, err := h.Store.GetUserByEmail(ctx, c.Email)
 	if err != nil {
 		// Constant-time-ish: 401 even when user not found.
@@ -137,14 +138,44 @@ func (h *Handlers) login(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusUnauthorized, ErrInvalidCredentials.Error())
 		return
 	}
+	// Lockout gate: account is in a temporary lock window. Refuse
+	// without comparing the password — both to short-circuit DB load
+	// and to deny the attacker timing oracles. 429 with Retry-After
+	// is the closest semantic match: "you've been told to wait".
+	if u.IsLocked(now) {
+		retry := time.Until(*u.LockedUntil).Round(time.Second)
+		if retry < time.Second {
+			retry = time.Second
+		}
+		w.Header().Set("Retry-After", strNum(int64(retry.Seconds())))
+		h.audit(r, AuditLoginLockedOut, u.ID, u.Email, "locked until "+u.LockedUntil.Format(time.RFC3339))
+		writeErr(w, http.StatusTooManyRequests, ErrAccountLocked.Error())
+		return
+	}
 	if err := VerifyPassword(u.PasswordHash, c.Password); err != nil {
-		h.audit(r, AuditLoginFail, u.ID, u.Email, "bad password")
+		count, lockedUntil, _ := h.Store.RecordLoginFailure(ctx, u.ID, now)
+		detail := "bad password"
+		if lockedUntil != nil && lockedUntil.After(now) && count >= LockoutThreshold {
+			detail = "bad password; account locked until " + lockedUntil.Format(time.RFC3339)
+			h.audit(r, AuditLoginLockedTrip, u.ID, u.Email, detail)
+		} else {
+			h.audit(r, AuditLoginFail, u.ID, u.Email, detail)
+		}
 		writeErr(w, http.StatusUnauthorized, ErrInvalidCredentials.Error())
 		return
 	}
+	_ = h.Store.RecordLoginSuccess(ctx, u.ID)
 	_ = h.Store.TouchLastLogin(ctx, u.ID)
 	h.audit(r, AuditLoginOK, u.ID, u.Email, "")
 	h.respondWithToken(w, r, u, 0)
+}
+
+// now returns the current time, allowing tests to inject a clock.
+func (h *Handlers) now() time.Time {
+	if h.Now != nil {
+		return h.Now()
+	}
+	return time.Now()
 }
 
 func (h *Handlers) me(w http.ResponseWriter, r *http.Request) {

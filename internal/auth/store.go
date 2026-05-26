@@ -20,6 +20,16 @@ type Store interface {
 	GetUserByEmail(ctx context.Context, email string) (User, error)
 	GetUserByID(ctx context.Context, id int64) (User, error)
 	TouchLastLogin(ctx context.Context, id int64) error
+	// RecordLoginFailure increments the consecutive-failure counter for
+	// the user. When the count crosses LockoutThreshold the row is
+	// locked until now + LockoutDuration. Returns the resulting
+	// (failed_count, locked_until) so the handler can decide what to
+	// emit. Best-effort — failure to persist must not block the login
+	// response.
+	RecordLoginFailure(ctx context.Context, userID int64, now time.Time) (failedCount int, lockedUntil *time.Time, err error)
+	// RecordLoginSuccess resets the failure counter and clears
+	// locked_until. Idempotent.
+	RecordLoginSuccess(ctx context.Context, userID int64) error
 }
 
 // PgStore is a pgxpool-backed implementation of Store.
@@ -39,12 +49,14 @@ func (s *PgStore) CreateUser(ctx context.Context, email, passwordHash string, ti
 	const q = `
 		INSERT INTO users (email, password_hash, tier)
 		VALUES ($1, $2, $3)
-		RETURNING id, email, password_hash, tier, created_at, updated_at, last_login_at
+		RETURNING id, email, password_hash, tier, created_at, updated_at, last_login_at,
+		          failed_login_count, locked_until
 	`
 	var u User
 	err := s.Pool.QueryRow(ctx, q, normalizeEmail(email), passwordHash, int16(tier)).Scan(
 		&u.ID, &u.Email, &u.PasswordHash, &u.Tier,
 		&u.CreatedAt, &u.UpdatedAt, &u.LastLoginAt,
+		&u.FailedLoginCount, &u.LockedUntil,
 	)
 	if err != nil {
 		if isUniqueViolation(err) {
@@ -59,13 +71,15 @@ func (s *PgStore) CreateUser(ctx context.Context, email, passwordHash string, ti
 // ErrUserNotFound when no row matches.
 func (s *PgStore) GetUserByEmail(ctx context.Context, email string) (User, error) {
 	const q = `
-		SELECT id, email, password_hash, tier, created_at, updated_at, last_login_at
+		SELECT id, email, password_hash, tier, created_at, updated_at, last_login_at,
+		       failed_login_count, locked_until
 		FROM users WHERE email = $1
 	`
 	var u User
 	err := s.Pool.QueryRow(ctx, q, normalizeEmail(email)).Scan(
 		&u.ID, &u.Email, &u.PasswordHash, &u.Tier,
 		&u.CreatedAt, &u.UpdatedAt, &u.LastLoginAt,
+		&u.FailedLoginCount, &u.LockedUntil,
 	)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -80,13 +94,15 @@ func (s *PgStore) GetUserByEmail(ctx context.Context, email string) (User, error
 // request — must stay cheap. Add caching here if it becomes a hot path.
 func (s *PgStore) GetUserByID(ctx context.Context, id int64) (User, error) {
 	const q = `
-		SELECT id, email, password_hash, tier, created_at, updated_at, last_login_at
+		SELECT id, email, password_hash, tier, created_at, updated_at, last_login_at,
+		       failed_login_count, locked_until
 		FROM users WHERE id = $1
 	`
 	var u User
 	err := s.Pool.QueryRow(ctx, q, id).Scan(
 		&u.ID, &u.Email, &u.PasswordHash, &u.Tier,
 		&u.CreatedAt, &u.UpdatedAt, &u.LastLoginAt,
+		&u.FailedLoginCount, &u.LockedUntil,
 	)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -105,6 +121,50 @@ func (s *PgStore) TouchLastLogin(ctx context.Context, id int64) error {
 		WHERE id = $1
 	`
 	_, err := s.Pool.Exec(ctx, q, id)
+	return err
+}
+
+// RecordLoginFailure increments failed_login_count and, when the count
+// crosses LockoutThreshold, sets locked_until to now + LockoutDuration.
+// All in one UPDATE so concurrent failures from credential stuffing
+// can't undercount.
+//
+// Returns the post-update (count, locked_until). Caller decides what
+// to do with the values — typically: emit an audit event when the
+// lock first trips, otherwise just log the failure.
+func (s *PgStore) RecordLoginFailure(ctx context.Context, userID int64, now time.Time) (int, *time.Time, error) {
+	const q = `
+		UPDATE users
+		   SET failed_login_count = failed_login_count + 1,
+		       locked_until = CASE
+		           WHEN failed_login_count + 1 >= $2 THEN $3
+		           ELSE locked_until
+		       END,
+		       updated_at = NOW()
+		 WHERE id = $1
+		RETURNING failed_login_count, locked_until
+	`
+	lockUntil := now.Add(LockoutDuration)
+	var count int
+	var locked *time.Time
+	err := s.Pool.QueryRow(ctx, q, userID, LockoutThreshold, lockUntil).Scan(&count, &locked)
+	if err != nil {
+		return 0, nil, err
+	}
+	return count, locked, nil
+}
+
+// RecordLoginSuccess clears the failure counter + lock window. Called
+// after a verified password match, before the session token is minted.
+func (s *PgStore) RecordLoginSuccess(ctx context.Context, userID int64) error {
+	const q = `
+		UPDATE users
+		   SET failed_login_count = 0,
+		       locked_until = NULL,
+		       updated_at = NOW()
+		 WHERE id = $1
+	`
+	_, err := s.Pool.Exec(ctx, q, userID)
 	return err
 }
 

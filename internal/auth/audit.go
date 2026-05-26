@@ -30,6 +30,8 @@ type AuditKind string
 const (
 	AuditLoginOK              AuditKind = "auth.login.ok"
 	AuditLoginFail            AuditKind = "auth.login.fail"
+	AuditLoginLockedTrip      AuditKind = "auth.login.locked_trip"
+	AuditLoginLockedOut       AuditKind = "auth.login.locked_out"
 	AuditSignupOK             AuditKind = "auth.signup.ok"
 	AuditSignupFail           AuditKind = "auth.signup.fail"
 	AuditRefreshOK            AuditKind = "auth.refresh.ok"
@@ -59,7 +61,8 @@ func NewSlogAuditSink(l *slog.Logger) *SlogAuditSink {
 
 func (s *SlogAuditSink) Emit(ctx context.Context, ev AuditEvent) {
 	level := slog.LevelInfo
-	if ev.Kind == AuditRefreshReuseDetected {
+	switch ev.Kind {
+	case AuditRefreshReuseDetected, AuditLoginLockedTrip, AuditLoginLockedOut:
 		level = slog.LevelWarn
 	}
 	ua := ev.UserAgent
