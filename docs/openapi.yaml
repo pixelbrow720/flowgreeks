@@ -50,6 +50,46 @@ paths:
               schema:
                 $ref: "#/components/schemas/HealthResponse"
 
+  /health/ready:
+    get:
+      tags: [System]
+      summary: Readiness probe (NATS + Postgres reachability)
+      description: |
+        Returns 200 with per-dependency status when all dependencies
+        are reachable, 503 otherwise. Use this — not `/health` — as
+        the orchestrator's readiness target so the service is removed
+        from rotation during transient downstream blips without
+        triggering a liveness restart.
+      operationId: getReadiness
+      responses:
+        "200":
+          description: All deps healthy
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ReadinessResponse" }
+        "503":
+          description: One or more deps unhealthy
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ReadinessResponse" }
+
+  /metrics:
+    get:
+      tags: [System]
+      summary: Prometheus metrics endpoint
+      description: |
+        Exposes the standard Prometheus text exposition format for the
+        api binary. Compute and ingest expose their own /metrics on
+        :9092 and :9091 respectively. The full metric catalog —
+        including the alert rules paired with each — lives in
+        deploy/prometheus/flowgreeks.rules.yml.
+      operationId: getMetrics
+      responses:
+        "200":
+          description: Prometheus exposition
+          content:
+            text/plain: {}
+
   /api/snapshot/{symbol}:
     get:
       tags: [State]
@@ -324,6 +364,25 @@ components:
       properties:
         status: { type: string, example: ok }
         service: { type: string, example: api }
+
+    ReadinessResponse:
+      type: object
+      required: [status, service, deps]
+      properties:
+        status:
+          type: string
+          enum: [ready, not_ready]
+        service: { type: string, example: api }
+        deps:
+          type: object
+          additionalProperties:
+            type: object
+            properties:
+              ok: { type: boolean }
+              error: { type: string }
+          example:
+            nats: { ok: true }
+            postgres: { ok: false, error: "ping: connection refused" }
 
     LevelsResponse:
       type: object
