@@ -218,6 +218,7 @@ func (s *Session) Run(parent context.Context) error {
 	go func() {
 		for err := range errs {
 			s.log.Warn("replay reader error", "session", s.id, "err", err)
+			publishErrorsTotal.Inc()
 			s.updateStatus(func(st *SessionStatus) {
 				st.Errors++
 				st.Error = err.Error()
@@ -265,12 +266,14 @@ func (s *Session) Run(parent context.Context) error {
 				}
 			}
 			if err := s.pub.Publish(ctx, t); err != nil {
+				publishErrorsTotal.Inc()
 				s.updateStatus(func(st *SessionStatus) {
 					st.Errors++
 					st.Error = err.Error()
 				})
 				continue
 			}
+			ticksPublishedTotal.Inc()
 			s.updateStatus(func(st *SessionStatus) {
 				st.Published++
 				st.CurrentTs = time.Unix(0, int64(t.TsEvent)).UTC()

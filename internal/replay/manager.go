@@ -61,20 +61,27 @@ func (m *Manager) Create(ctx context.Context, id string, rng Range, opts Session
 	m.mu.Lock()
 	if _, ok := m.sessions[id]; ok {
 		m.mu.Unlock()
+		sessionsRejected.WithLabelValues("exists").Inc()
 		return nil, ErrSessionExists
 	}
 	if len(m.sessions) >= m.maxOpen {
 		m.mu.Unlock()
+		sessionsRejected.WithLabelValues("limit").Inc()
 		return nil, ErrSessionLimit
 	}
 	sess := NewSession(id, rng, m.reader, m.pub, m.log.With("session", id), opts)
 	m.sessions[id] = sess
+	count := len(m.sessions)
 	m.mu.Unlock()
+	sessionsCreated.Inc()
+	sessionsActive.Set(float64(count))
 
 	go func() {
 		if err := sess.Run(ctx); err != nil {
 			m.log.Warn("session run exited with error", "session", id, "err", err)
 		}
+		st := sess.Status()
+		sessionsFinishedByState.WithLabelValues(string(st.State)).Inc()
 		// Schedule reap after grace period. Status() still works during
 		// the window so a late /status fetch returns the final outcome.
 		t := time.NewTimer(m.reapAfter)
@@ -89,7 +96,9 @@ func (m *Manager) Create(ctx context.Context, id string, rng Range, opts Session
 		if existing, ok := m.sessions[id]; ok && existing == sess {
 			delete(m.sessions, id)
 		}
+		count := len(m.sessions)
 		m.mu.Unlock()
+		sessionsActive.Set(float64(count))
 	}()
 	return sess, nil
 }
