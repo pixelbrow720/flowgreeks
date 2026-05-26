@@ -5,14 +5,15 @@
 
 ## TL;DR
 
-Backend is **structurally production-ready** AND **production-proven** for everything that doesn't require live OPRA data. Defense-in-depth, six layers deep:
+Backend is **structurally production-ready** AND **production-proven** for everything that doesn't require live OPRA data. Defense-in-depth, seven layers deep:
 
 1. Per-IP rate limit on `/auth/*`
 2. Per-user rate limit on protected REST routes
 3. Account lockout after 10 failed logins
 4. Refresh-token family revocation on reuse detection
-5. Global HTTP body cap + per-WS read limits
-6. Audit log + Prometheus metrics + nightly 1000-client ws_stress
+5. Global HTTP body cap (1 MiB) + per-WS read limits (1–4 KiB)
+6. Security response headers (HSTS / CSP / nosniff / DENY-frame / no-referrer / CORP)
+7. Audit log + Prometheus metrics + Prometheus alert rules + nightly 1000-client ws_stress
 
 The next concrete blocker is the Databento OPRA account unlock — until that lands, we cannot do live verification, calibration, or sustained load tests against real data.
 
@@ -20,10 +21,13 @@ While waiting, the **frontend track (mockup2/)** is the most useful work. The mo
 
 ## Where we are
 
-**Phase:** M0–M9 backend + post-M9 hardening (A–H) + observability + production-readiness + deep review + production-proven hardening + backstop layer + final hardening — **all complete**.
+**Phase:** M0–M9 backend + post-M9 hardening (A–H) + observability + production-readiness + deep review + production-proven hardening + backstop layer + final hardening + browser hardening — **all complete**.
 
 **Latest commit head (most recent first):**
 ```
+f1fa3c1 feat(api): security response headers + SECURITY.md
+b8fff04 ops: prometheus alert rules for auth surface
+db0103c docs: capture final hardening pass (WS limits, body cap, /health/live, auth metrics)
 8d36519 feat(api,auth): WS read limits + body cap + /health/live + auth metrics
 f7e9c95 docs: refresh CHANGELOG/PROGRESS/REVIEW/HANDOFF for backstop layer
 a7b8a78 test(databento): cover dbnFixedString + resolveSymbol edge cases
@@ -36,7 +40,7 @@ afb7831 fix: deep-OTM IV widen + synth recenter + bump protobuf + CI security
 4100e7f feat(auth): refresh-token reuse detection + audit log
 ```
 
-**Test state:** `go test ./...` green across cmd/api + 14 internal packages. `go vet ./...` clean. `staticcheck ./...` clean. `govulncheck ./...` clean. CI runs `-race` on every PR. Nightly workflow exercises 1000-client WS load against demo stack.
+**Test state:** `go test ./...` green across cmd/api + 14 internal packages. `go vet ./...` clean. `staticcheck ./...` clean. `govulncheck ./...` clean. CI runs `-race` on every PR. Nightly workflow exercises 1000-client WS load against demo stack. `SECURITY.md` published with reporting channel + posture documentation.
 
 ## What was done in the latest session (2026-05-27, end-of-day extension)
 

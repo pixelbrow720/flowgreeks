@@ -126,6 +126,9 @@ Last sweep before frontend integration. Caps every remaining "could a hostile cl
 | F3 | No global HTTP body cap — routes that forgot per-handler `LimitReader` had no fallback | ✅ `8d36519` — `api.BodyLimit` middleware (1 MiB via `http.MaxBytesReader`) on every chi-mounted route. |
 | F4 | `/health` only — no canonical `/health/live` for k8s livenessProbe | ✅ `8d36519` — `/health/live` alias added. |
 | F5 | Auth surface had structured audit log but no Prometheus counters — SIEM rules had to grep slog | ✅ `8d36519` — `flowgreeks_auth_{login,signup,refresh}_attempts_total{result=...}`, `…_logouts_total`, `…_account_lockouts_total`. Bounded cardinality. |
+| F6 | Auth metrics existed but no alert rules paged on suspicious patterns | ✅ `b8fff04` — `AuthLoginFailureBurst` (warn), `AuthLockoutTripBurst` (page), `AuthRefreshReuseDetected` (page). |
+| F7 | No security response headers (HSTS / CSP / nosniff / DENY-frame) — browser-side attack surface unprotected | ✅ `f1fa3c1` — `api.SecurityHeaders` middleware. HSTS gated on TLS so local dev still works. |
+| F8 | No `SECURITY.md` reporting channel | ✅ `f1fa3c1` — published with six-layer defense posture, auth model, audit + telemetry plumbing, outbound SSRF guard, CI/nightly verification, production-config refusal list. |
 
 ## Files reviewed
 
@@ -148,9 +151,9 @@ The pattern is reusable. Spawn four `Explore` agents in parallel against the sam
 
 ---
 
-**Last updated:** 2026-05-27 (final hardening pass)
+**Last updated:** 2026-05-27 (final hardening pass + browser hardening)
 **Original review:** 2026-05-26 (deep-review-pass-1)
 **Hardening pass:** 2026-05-27
 **Backstop layer:** 2026-05-27
-**Total findings:** 30 deep-review + 5 hardening + 2 backstop + 5 final (30 fixed, 2 partially, 10 deferred / won't-fix)
-**Commits:** `5ec2a0c`, `b3748e7`, `d95d599`, `8ba94ee`, `864f330`, `b8a12cc`, `9793e43`, `4100e7f`, `3b1358a`, `afb7831`, `91a5dab`, `3065252`, `cde848e`, `a7b8a78`, `8d36519`
+**Total findings:** 30 deep-review + 5 hardening + 2 backstop + 8 final (33 fixed, 2 partially, 10 deferred / won't-fix)
+**Commits:** `5ec2a0c`, `b3748e7`, `d95d599`, `8ba94ee`, `864f330`, `b8a12cc`, `9793e43`, `4100e7f`, `3b1358a`, `afb7831`, `91a5dab`, `3065252`, `cde848e`, `a7b8a78`, `8d36519`, `b8fff04`, `f1fa3c1`
