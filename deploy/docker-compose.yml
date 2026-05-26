@@ -198,7 +198,49 @@ services:
       nats:
         condition: service_healthy
 
+  # Observability profile (opt-in). Pairs with the metrics + alert
+  # rules + dashboard JSON checked into deploy/. Bring up with
+  # `--profile obs` (or combine with app/demo).
+  prometheus:
+    profiles: ["obs", "app", "demo"]
+    container_name: fg-prometheus
+    image: prom/prometheus:v2.54.1
+    restart: unless-stopped
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--storage.tsdb.path=/prometheus"
+      - "--storage.tsdb.retention.time=7d"
+      - "--web.console.libraries=/usr/share/prometheus/console_libraries"
+      - "--web.console.templates=/usr/share/prometheus/consoles"
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./prometheus/flowgreeks.rules.yml:/etc/prometheus/flowgreeks.rules.yml:ro
+      - prometheus-data:/prometheus
+
+  grafana:
+    profiles: ["obs", "app", "demo"]
+    container_name: fg-grafana
+    image: grafana/grafana:11.2.0
+    restart: unless-stopped
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: "Viewer"
+      GF_USERS_DEFAULT_THEME: "dark"
+      GF_LOG_LEVEL: "warn"
+    ports:
+      - "3001:3000"
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/flowgreeks-pipeline.json:/var/lib/grafana/dashboards/flowgreeks-pipeline.json:ro
+      - grafana-data:/var/lib/grafana
+    depends_on:
+      - prometheus
+
 volumes:
   postgres-data:
   redis-data:
   nats-data:
+  prometheus-data:
+  grafana-data:
