@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"flowgreeks/internal/alerts"
@@ -35,11 +36,59 @@ func (h *AlertHandlers) Mount(r chi.Router) {
 	r.Delete("/api/alerts/rules/{id}", h.delete)
 }
 
+// list serves the rules belonging to the requesting user, paginated.
+//
+// Query params:
+//   ?limit=N   default 50, max 200
+//   ?offset=N  default 0
+//
+// Response shape:
+//   {"rules": [...], "total": N, "offset": N, "limit": N}
+//
+// The shape is consistent across pages so a frontend can render
+// "showing 1-25 of 312" without juggling header parsing.
 func (h *AlertHandlers) list(w http.ResponseWriter, r *http.Request) {
 	userID := r.Header.Get("X-User-ID")
-	rules := h.Engine.ListRules(userID)
+	limit := parseQueryInt(r, "limit", 50, 1, 200)
+	offset := parseQueryInt(r, "offset", 0, 0, 1<<31-1)
+	rules, total := h.Engine.ListRulesPage(userID, offset, limit)
+	resp := struct {
+		Rules  []alerts.Rule `json:"rules"`
+		Total  int           `json:"total"`
+		Offset int           `json:"offset"`
+		Limit  int           `json:"limit"`
+	}{
+		Rules:  rules,
+		Total:  total,
+		Offset: offset,
+		Limit:  limit,
+	}
+	if resp.Rules == nil {
+		resp.Rules = []alerts.Rule{}
+	}
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(rules)
+	_ = json.NewEncoder(w).Encode(resp)
+}
+
+// parseQueryInt parses ?key=N from the request, falling back to def if
+// missing or malformed, and clamping to [min, max] so a hostile client
+// can't ask for limit=999999 and force a giant allocation.
+func parseQueryInt(r *http.Request, key string, def, min, max int) int {
+	raw := r.URL.Query().Get(key)
+	if raw == "" {
+		return def
+	}
+	v, err := strconv.Atoi(raw)
+	if err != nil {
+		return def
+	}
+	if v < min {
+		return min
+	}
+	if v > max {
+		return max
+	}
+	return v
 }
 
 func (h *AlertHandlers) upsert(w http.ResponseWriter, r *http.Request) {

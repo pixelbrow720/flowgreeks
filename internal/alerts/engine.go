@@ -58,7 +58,9 @@ func (e *Engine) RemoveRule(id string) bool {
 }
 
 // ListRules returns a copy of the rule set, optionally filtered by user.
-// Empty userID returns all rules (admin view).
+// Empty userID returns all rules (admin view). Results are sorted by
+// rule ID so paged responses are stable across calls — without a sort,
+// map iteration order would scramble pages.
 func (e *Engine) ListRules(userID string) []Rule {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
@@ -69,7 +71,44 @@ func (e *Engine) ListRules(userID string) []Rule {
 		}
 		out = append(out, *r)
 	}
+	sortRulesByID(out)
 	return out
+}
+
+// ListRulesPage is the paginated counterpart to ListRules. Returns up
+// to limit rules starting at offset, plus the total count (post-filter,
+// pre-pagination) so callers can render "showing 1-25 of 312".
+//
+// limit < 1 is normalised to a sensible default; offset < 0 to 0.
+func (e *Engine) ListRulesPage(userID string, offset, limit int) (rules []Rule, total int) {
+	if limit < 1 {
+		limit = 50
+	}
+	if offset < 0 {
+		offset = 0
+	}
+	all := e.ListRules(userID)
+	total = len(all)
+	if offset >= total {
+		return nil, total
+	}
+	end := offset + limit
+	if end > total {
+		end = total
+	}
+	return all[offset:end], total
+}
+
+func sortRulesByID(rules []Rule) {
+	// stdlib sort.Slice would also work; this avoids the import for a
+	// short list and is plenty fast for the realistic rule count.
+	for i := 1; i < len(rules); i++ {
+		j := i
+		for j > 0 && rules[j-1].ID > rules[j].ID {
+			rules[j-1], rules[j] = rules[j], rules[j-1]
+			j--
+		}
+	}
 }
 
 // AddSink registers a delivery target by id.
