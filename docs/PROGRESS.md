@@ -12,9 +12,9 @@
 
 ## Current state
 
-**Phase:** M0–M9 backend + post-M9 hardening (A–H) — **✅ COMPLETE**
+**Phase:** M0–M9 backend + post-M9 hardening (A–H) + ops/security follow-ups — **✅ COMPLETE**
 
-**Last session:** 2026-05-26 — Marathon continued through 8 post-M9 tracks (A–H). 20 commits on `main`. Backend + cold-path persistence + backtest REST + CI all green.
+**Last session:** 2026-05-26 — Continued through 6 follow-up tracks while waiting on Databento OPRA unlock. 26+ commits on `main`. Backend + ops + security hardening all green.
 
 ```
 123b418 ci: add GitHub Actions test workflow
@@ -65,6 +65,17 @@ bfd4d2d M2: Greeks + dealer + GEX + basis
 - ✅ **F** — Persist `dealer_state_1s` to TimescaleDB: migration 0004 hypertable + `store.StateWriter` (batched COPY FROM) + compute wiring; 7d compression + 14mo retention
 - ✅ **G** — REST `POST /api/backtest/run`: reads `dealer_state_1s` archive, replays through backtest engine using `alerts.Rule` predicate triple (Kind+Threshold+StringArg), 30s deadline, returns Sharpe/maxDD/trades
 - ✅ **H** — GitHub Actions CI: `.github/workflows/test.yml` runs build+vet+test (with race + tidy-drift guard) + golangci-lint on push and PR
+
+**Ops + security follow-ups (post-H, while OPRA still locked):**
+
+- ✅ **synth_state publisher** — `scripts/synth_state` emits realistic `state.<sym>.gex` + `narrative.<sym>` at 1 Hz so frontend can be exercised without Databento
+- ✅ **Docker compose end-to-end** — `deploy/Dockerfile` (multi-stage distroless) + `deploy/docker-compose.yml` with three profiles: default (infra), `app` (infra + 4 binaries + migration sidecar), `demo` (infra + api + synth_state)
+- ✅ **OpenAPI 3.1 spec** — `docs/openapi.yaml` documents every REST route currently mounted, ready for frontend codegen
+- ✅ **golangci-lint v2 config** — migrated from legacy v1 schema, dropped gosimple/prealloc, added gosec/gocritic/bodyclose
+- ✅ **Auth gate wired** — `Handlers.MountPublic` (snapshot, levels) vs `MountProtected` (simulate, alerts, backtest); when `AUTH_ENABLED=true` protected group runs behind `auth.Middleware`
+- ✅ **WS stress test** — `scripts/ws_stress` spins up N clients against `/ws/live`, reports connected count, aggregate msg/s, p50/p95/p99/max latency
+- ✅ **HTTP metrics middleware** — per-route Prometheus histograms + counters (`flowgreeks_http_requests_total`, `_request_duration_seconds`, `_response_bytes`) keyed by chi route pattern so cardinality stays bounded
+- ✅ **Auth rate limit** — per-IP token bucket on `/auth/{signup,login}`, 5 burst with ~12s refill, 429 + `Retry-After`
 
 **Backend test surface:**
 
