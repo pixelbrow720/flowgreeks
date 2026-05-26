@@ -166,6 +166,76 @@ func TestRefresh_OldTokenRevokedAfterRotation(t *testing.T) {
 	}
 }
 
+// TestRefresh_ReuseDetectionRevokesFamily verifies the kill-switch:
+// presenting a rotated (revoked) refresh token nukes the entire family,
+// including the freshly-issued descendant the legitimate client holds.
+// The legitimate user is forced to log in again, which is the correct
+// outcome when a leak is suspected.
+func TestRefresh_ReuseDetectionRevokesFamily(t *testing.T) {
+	r, _, _, _ := build(t)
+	s1 := loginRoundtrip(t, r)
+
+	// Legitimate rotation: s1 -> s2.
+	body, _ := json.Marshal(refreshReq{RefreshToken: s1.RefreshToken})
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/auth/refresh", bytes.NewReader(body)))
+	if w.Code != http.StatusOK {
+		t.Fatalf("first refresh failed: %d", w.Code)
+	}
+	var s2 sessionResp
+	_ = json.Unmarshal(w.Body.Bytes(), &s2)
+
+	// Attacker replays s1 (the rotated, revoked one). This must 401
+	// AND kill s2 alongside.
+	body, _ = json.Marshal(refreshReq{RefreshToken: s1.RefreshToken})
+	w = httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/auth/refresh", bytes.NewReader(body)))
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("reuse must 401, got %d", w.Code)
+	}
+
+	// s2 should now be poisoned by family revocation.
+	body, _ = json.Marshal(refreshReq{RefreshToken: s2.RefreshToken})
+	w = httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/auth/refresh", bytes.NewReader(body)))
+	if w.Code != http.StatusUnauthorized {
+		t.Errorf("descendant must be revoked after reuse detection, got %d: %s", w.Code, w.Body.String())
+	}
+}
+
+// TestRefresh_DistinctLoginsHaveDistinctFamilies confirms reuse detection
+// only kills the offending family — a separate session (different login)
+// must keep working.
+func TestRefresh_DistinctLoginsHaveDistinctFamilies(t *testing.T) {
+	r, _, _, _ := build(t)
+	sA := loginRoundtrip(t, r)
+	sB := loginRoundtrip(t, r) // different family
+
+	// Rotate A.
+	body, _ := json.Marshal(refreshReq{RefreshToken: sA.RefreshToken})
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/auth/refresh", bytes.NewReader(body)))
+	if w.Code != http.StatusOK {
+		t.Fatalf("rotate A failed: %d", w.Code)
+	}
+
+	// Replay A — kills A's family.
+	body, _ = json.Marshal(refreshReq{RefreshToken: sA.RefreshToken})
+	w = httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/auth/refresh", bytes.NewReader(body)))
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("reuse on A must 401")
+	}
+
+	// B is in a different family — must still rotate cleanly.
+	body, _ = json.Marshal(refreshReq{RefreshToken: sB.RefreshToken})
+	w = httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/auth/refresh", bytes.NewReader(body)))
+	if w.Code != http.StatusOK {
+		t.Errorf("B must survive A's poisoning, got %d: %s", w.Code, w.Body.String())
+	}
+}
+
 func TestRefresh_UnknownTokenRejects(t *testing.T) {
 	r, _, _, _ := build(t)
 	body, _ := json.Marshal(refreshReq{RefreshToken: "not-a-real-token-just-junk"})

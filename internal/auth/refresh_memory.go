@@ -18,19 +18,23 @@ func NewMemoryRefreshTokenStore() *MemoryRefreshTokenStore {
 	return &MemoryRefreshTokenStore{nextID: 1}
 }
 
-func (s *MemoryRefreshTokenStore) Create(_ context.Context, userID int64, hash []byte, expiresAt time.Time) (int64, error) {
+func (s *MemoryRefreshTokenStore) Create(_ context.Context, userID, familyID int64, hash []byte, expiresAt time.Time) (int64, int64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	id := s.nextID
 	s.nextID++
+	if familyID == 0 {
+		familyID = id
+	}
 	s.rows = append(s.rows, RefreshToken{
 		ID:        id,
 		UserID:    userID,
+		FamilyID:  familyID,
 		TokenHash: append([]byte(nil), hash...),
 		ExpiresAt: expiresAt,
 		CreatedAt: time.Now(),
 	})
-	return id, nil
+	return id, familyID, nil
 }
 
 func (s *MemoryRefreshTokenStore) Lookup(_ context.Context, hash []byte) (RefreshToken, error) {
@@ -57,8 +61,8 @@ func (s *MemoryRefreshTokenStore) Revoke(_ context.Context, id int64) error {
 }
 
 // ConsumeForRotation matches the Pg semantics: atomic CAS-style consume.
-// Implementation is trivial under our single mutex — production-correct
-// because we hold the lock across check + write.
+// On Inactive, returns the offending row so callers can run reuse
+// detection (revoke its entire family).
 func (s *MemoryRefreshTokenStore) ConsumeForRotation(_ context.Context, hash []byte, now time.Time) (RefreshToken, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -66,9 +70,8 @@ func (s *MemoryRefreshTokenStore) ConsumeForRotation(_ context.Context, hash []b
 		if !equalBytes(s.rows[i].TokenHash, hash) {
 			continue
 		}
-		// Found row; decide active vs inactive at this instant.
 		if s.rows[i].RevokedAt != nil || !now.Before(s.rows[i].ExpiresAt) {
-			return RefreshToken{}, ErrRefreshTokenInactive
+			return s.rows[i], ErrRefreshTokenInactive
 		}
 		pre := s.rows[i]
 		t := now
@@ -76,6 +79,21 @@ func (s *MemoryRefreshTokenStore) ConsumeForRotation(_ context.Context, hash []b
 		return pre, nil
 	}
 	return RefreshToken{}, ErrRefreshTokenNotFound
+}
+
+// RevokeFamily marks every active row sharing familyID as revoked.
+// Used by the reuse-detection kill switch.
+func (s *MemoryRefreshTokenStore) RevokeFamily(_ context.Context, familyID int64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := time.Now()
+	for i := range s.rows {
+		if s.rows[i].FamilyID == familyID && s.rows[i].RevokedAt == nil {
+			t := now
+			s.rows[i].RevokedAt = &t
+		}
+	}
+	return nil
 }
 
 func (s *MemoryRefreshTokenStore) RevokeAllForUser(_ context.Context, userID int64) error {

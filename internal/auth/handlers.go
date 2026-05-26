@@ -16,6 +16,7 @@ type Handlers struct {
 	RefreshStore RefreshTokenStore // optional; nil = refresh flow disabled
 	Issuer       *Issuer
 	Limiter      *RateLimiter // optional; nil = no rate limit
+	Audit        AuditSink    // optional; nil = audit logging disabled
 	Now          func() time.Time // injectable for tests; defaults to time.Now
 }
 
@@ -87,11 +88,13 @@ func (h *Handlers) signup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !looksLikeEmail(c.Email) {
+		h.audit(r, AuditSignupFail, 0, c.Email, "invalid email")
 		writeErr(w, http.StatusBadRequest, ErrInvalidEmail.Error())
 		return
 	}
 	hash, err := HashPassword(c.Password)
 	if err != nil {
+		h.audit(r, AuditSignupFail, 0, c.Email, "password too short")
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -101,13 +104,16 @@ func (h *Handlers) signup(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		switch err {
 		case ErrEmailTaken:
+			h.audit(r, AuditSignupFail, 0, c.Email, "email taken")
 			writeErr(w, http.StatusConflict, err.Error())
 		default:
+			h.audit(r, AuditSignupFail, 0, c.Email, err.Error())
 			writeErr(w, http.StatusInternalServerError, err.Error())
 		}
 		return
 	}
-	h.respondWithToken(w, r, u)
+	h.audit(r, AuditSignupOK, u.ID, u.Email, "")
+	h.respondWithToken(w, r, u, 0)
 }
 
 func (h *Handlers) login(w http.ResponseWriter, r *http.Request) {
@@ -127,15 +133,18 @@ func (h *Handlers) login(w http.ResponseWriter, r *http.Request) {
 	u, err := h.Store.GetUserByEmail(ctx, c.Email)
 	if err != nil {
 		// Constant-time-ish: 401 even when user not found.
+		h.audit(r, AuditLoginFail, 0, c.Email, "unknown user")
 		writeErr(w, http.StatusUnauthorized, ErrInvalidCredentials.Error())
 		return
 	}
 	if err := VerifyPassword(u.PasswordHash, c.Password); err != nil {
+		h.audit(r, AuditLoginFail, u.ID, u.Email, "bad password")
 		writeErr(w, http.StatusUnauthorized, ErrInvalidCredentials.Error())
 		return
 	}
 	_ = h.Store.TouchLastLogin(ctx, u.ID)
-	h.respondWithToken(w, r, u)
+	h.audit(r, AuditLoginOK, u.ID, u.Email, "")
+	h.respondWithToken(w, r, u, 0)
 }
 
 func (h *Handlers) me(w http.ResponseWriter, r *http.Request) {
@@ -155,7 +164,7 @@ func (h *Handlers) me(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(userOut{ID: u.ID, Email: u.Email, Tier: u.Tier.String()})
 }
 
-func (h *Handlers) respondWithToken(w http.ResponseWriter, r *http.Request, u User) {
+func (h *Handlers) respondWithToken(w http.ResponseWriter, r *http.Request, u User, familyID int64) {
 	now := time.Now()
 	if h.Now != nil {
 		now = h.Now()
@@ -178,7 +187,7 @@ func (h *Handlers) respondWithToken(w http.ResponseWriter, r *http.Request, u Us
 		}
 		ctx, cancel := context.WithTimeout(r.Context(), LookupTimeout)
 		defer cancel()
-		if _, err := h.RefreshStore.Create(ctx, u.ID, hashRefreshSecret(secret), now.Add(RefreshTokenTTL)); err != nil {
+		if _, _, err := h.RefreshStore.Create(ctx, u.ID, familyID, hashRefreshSecret(secret), now.Add(RefreshTokenTTL)); err != nil {
 			writeErr(w, http.StatusInternalServerError, "refresh persist: "+err.Error())
 			return
 		}
@@ -191,6 +200,12 @@ func (h *Handlers) respondWithToken(w http.ResponseWriter, r *http.Request, u Us
 // refresh exchanges a refresh token for a fresh access token + a NEW
 // refresh token. The presented refresh token is revoked atomically so a
 // stolen token cannot be used twice — a clean rotation defeats replay.
+//
+// Reuse detection: if the presented token exists but is already revoked
+// or expired, the chain it belongs to is treated as compromised and
+// the entire family is revoked. The legitimate user will see their
+// next refresh fail and have to log in again — which is the right
+// outcome when a leak is suspected.
 //
 // On rotation failure (token unknown / revoked / expired) we 401, never
 // 200, so a leaked token can't degrade silently.
@@ -220,25 +235,32 @@ func (h *Handlers) refresh(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), LookupTimeout)
 	defer cancel()
-	// Atomic CAS: consume the token (revoke if active) in a single
-	// UPDATE … RETURNING. Two concurrent calls with the same token
-	// can both pass an earlier Lookup, but only one wins this query.
 	rec, err := h.RefreshStore.ConsumeForRotation(ctx, hashRefreshSecret(req.RefreshToken), now)
 	if err != nil {
 		switch err {
 		case ErrRefreshTokenInactive:
+			// rec carries the offending row — kill its family and audit
+			// loud. This is the canonical reuse-detection branch.
+			if rec.FamilyID != 0 {
+				_ = h.RefreshStore.RevokeFamily(ctx, rec.FamilyID)
+			}
+			h.audit(r, AuditRefreshReuseDetected, rec.UserID, "",
+				"family revoked: id="+strNum(rec.FamilyID))
 			writeErr(w, http.StatusUnauthorized, ErrRefreshTokenInactive.Error())
 		default:
+			h.audit(r, AuditRefreshFail, 0, "", err.Error())
 			writeErr(w, http.StatusUnauthorized, ErrInvalidToken.Error())
 		}
 		return
 	}
 	u, err := h.Store.GetUserByID(ctx, rec.UserID)
 	if err != nil {
+		h.audit(r, AuditRefreshFail, rec.UserID, "", "user gone")
 		writeErr(w, http.StatusUnauthorized, "user not found")
 		return
 	}
-	h.respondWithToken(w, r, u)
+	h.audit(r, AuditRefreshOK, u.ID, u.Email, "")
+	h.respondWithToken(w, r, u, rec.FamilyID)
 }
 
 // logout revokes the presented refresh token. The access token, being
@@ -276,8 +298,56 @@ func (h *Handlers) logout(w http.ResponseWriter, r *http.Request) {
 	rec, err := h.RefreshStore.Lookup(ctx, hashRefreshSecret(req.RefreshToken))
 	if err == nil {
 		_ = h.RefreshStore.Revoke(ctx, rec.ID)
+		h.audit(r, AuditLogout, rec.UserID, "", "")
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// audit emits an event to the configured sink, if any. Always
+// non-blocking from the handler's perspective — sink implementations
+// are responsible for not stalling the request.
+func (h *Handlers) audit(r *http.Request, kind AuditKind, userID int64, email, detail string) {
+	if h.Audit == nil {
+		return
+	}
+	now := time.Now()
+	if h.Now != nil {
+		now = h.Now()
+	}
+	h.Audit.Emit(r.Context(), AuditEvent{
+		Kind:       kind,
+		UserID:     userID,
+		Email:      strings.ToLower(strings.TrimSpace(email)),
+		IP:         clientIP(r),
+		UserAgent:  r.UserAgent(),
+		Detail:     detail,
+		OccurredAt: now,
+	})
+}
+
+// clientIP picks a sensible best-effort IP from the request. Honours
+// X-Forwarded-For first hop when present (the LB / ingress puts the
+// real client there); falls back to RemoteAddr.
+func clientIP(r *http.Request) string {
+	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+		if i := strings.IndexByte(xff, ','); i > 0 {
+			return strings.TrimSpace(xff[:i])
+		}
+		return strings.TrimSpace(xff)
+	}
+	if ra := r.RemoteAddr; ra != "" {
+		// Strip trailing :port — IPv6 brackets handled.
+		if ra[0] == '[' {
+			if end := strings.IndexByte(ra, ']'); end > 0 {
+				return ra[1:end]
+			}
+		}
+		if i := strings.LastIndexByte(ra, ':'); i > 0 {
+			return ra[:i]
+		}
+		return ra
+	}
+	return ""
 }
 
 func looksLikeEmail(e string) bool {
