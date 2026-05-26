@@ -82,13 +82,17 @@ type Broker struct {
 }
 
 func NewBroker() *Broker {
-	return &Broker{subscribers: make(map[*Subscriber]struct{}, 64)}
+	b := &Broker{subscribers: make(map[*Subscriber]struct{}, 64)}
+	wsSubscribers.Set(0)
+	return b
 }
 
 // Publish fans out the Snapshot to every Subscriber whose filter matches.
-// Drops to slow subscribers are silent — the Subscriber's Dropped counter
-// is incremented and surfaced via /metrics in M6.
+// Drops to slow subscribers are surfaced both on the Subscriber's Dropped
+// counter (per-connection visibility) and the package-level
+// flowgreeks_ws_drops_total counter (aggregate health).
 func (b *Broker) Publish(s Snapshot) {
+	wsPublished.WithLabelValues(symLabel(s.Symbol), string(s.Kind)).Inc()
 	b.mu.RLock()
 	defer b.mu.RUnlock()
 	for sub := range b.subscribers {
@@ -99,6 +103,7 @@ func (b *Broker) Publish(s Snapshot) {
 		case sub.ch <- s:
 		default:
 			sub.dropped++
+			wsDrops.WithLabelValues(symLabel(s.Symbol), string(s.Kind)).Inc()
 		}
 	}
 }
@@ -115,14 +120,18 @@ func (b *Broker) Subscribe(buf int, filter SubFilter) *Subscriber {
 	}
 	b.mu.Lock()
 	b.subscribers[sub] = struct{}{}
+	count := len(b.subscribers)
 	b.mu.Unlock()
+	wsSubscribers.Set(float64(count))
 	return sub
 }
 
 func (b *Broker) Unsubscribe(sub *Subscriber) {
 	b.mu.Lock()
 	delete(b.subscribers, sub)
+	count := len(b.subscribers)
 	b.mu.Unlock()
+	wsSubscribers.Set(float64(count))
 	close(sub.ch)
 }
 

@@ -5,6 +5,8 @@ import (
 	"strconv"
 	"time"
 
+	"flowgreeks/internal/feed"
+
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
 	"github.com/prometheus/client_golang/prometheus"
@@ -28,7 +30,34 @@ var (
 		Help:    "HTTP response body size, by method/route.",
 		Buckets: []float64{128, 1024, 8192, 65536, 524288, 4194304},
 	}, []string{"method", "route"})
+
+	wsSubscribers = promauto.NewGauge(prometheus.GaugeOpts{
+		Name: "flowgreeks_ws_subscribers",
+		Help: "Current number of WebSocket subscribers attached to the Broker.",
+	})
+
+	wsPublished = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "flowgreeks_ws_published_total",
+		Help: "Total Snapshot events fanned out by the Broker, by symbol/kind.",
+	}, []string{"symbol", "kind"})
+
+	wsDrops = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "flowgreeks_ws_drops_total",
+		Help: "Total Snapshot events dropped because a subscriber's channel was full.",
+	}, []string{"symbol", "kind"})
 )
+
+// symLabel returns a stable Prometheus label for a Symbol, keeping
+// cardinality bounded — only "spx", "ndx", or "unknown".
+func symLabel(s feed.Symbol) string {
+	switch s {
+	case feed.SymbolSPX:
+		return "spx"
+	case feed.SymbolNDX:
+		return "ndx"
+	}
+	return "unknown"
+}
 
 // MetricsMiddleware records per-request Prometheus metrics. Mount it
 // AFTER chi has resolved the route so RouteContext().RoutePattern()
