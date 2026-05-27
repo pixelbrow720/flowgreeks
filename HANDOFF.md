@@ -1,7 +1,7 @@
 # HANDOFF — 2026-05-27
 
 > Read this before doing anything in a new Claude Code session.
-> Source of truth ranking: this file > [PROGRESS.md](docs/PROGRESS.md) > [REVIEW.md](docs/REVIEW.md) > [CHANGELOG.md](CHANGELOG.md) > git log.
+> Source of truth ranking: this file > [`docs/reference/`](docs/reference/) > [`docs/PROGRESS.md`](docs/PROGRESS.md) > [`docs/REVIEW.md`](docs/REVIEW.md) > [`CHANGELOG.md`](CHANGELOG.md) > git log.
 
 ## TL;DR
 
@@ -117,10 +117,12 @@ Sisa yang masih bisa dikerjain tanpa OPRA:
 ## Repo orientation
 
 - `CLAUDE.md` — read this every session, always
+- **`docs/reference/`** — **deep validated documentation, one file per subsystem**, every diagram cited file:line. Read [`docs/reference/README.md`](docs/reference/README.md) for the recommended order
 - `docs/PROGRESS.md` — current phase + commit log
-- `docs/REVIEW.md` — 30-finding deep review + 5 hardening + 2 backstop, status per item
+- `docs/REVIEW.md` — 30-finding deep review + 5 hardening + 2 backstop + 8 final, status per item
 - `CHANGELOG.md` — chronological reference
 - `docs/openapi.yaml` — API contract
+- `SECURITY.md` — reporting channel + 7-layer defense posture
 - `scripts/migrations/` — `0001` users → `0007` account lockout
 
 ## User constraints (durable, restate every session)

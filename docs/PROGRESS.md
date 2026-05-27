@@ -146,7 +146,11 @@ Closing the structural gaps the deep review left deferred. Goal: move from "stru
 - ✅ **`/health/live` alias** — added next to `/health` so k8s livenessProbe + readinessProbe use canonical names. (`8d36519`)
 - ✅ **Auth Prometheus metrics** — `flowgreeks_auth_{login,signup,refresh}_attempts_total{result=...}`, `…_logouts_total`, `…_account_lockouts_total`. Bounded cardinality. Pairs with slog audit log. (`8d36519`)
 - ✅ **Auth Prometheus alert rules** — `AuthLoginFailureBurst` (warn), `AuthLockoutTripBurst` (page), `AuthRefreshReuseDetected` (page) in `deploy/prometheus/flowgreeks.rules.yml`. (`b8fff04`)
-- ✅ **Security response headers + SECURITY.md** — `SecurityHeaders` middleware sets `nosniff` / `DENY-frame` / `no-referrer` / `default-src 'none'` CSP / `same-origin` CORP. HSTS gated on TLS via `r.TLS || X-Forwarded-Proto=https`. `SECURITY.md` documents reporting channel + six-layer posture + auth model + audit + outbound SSRF guard + CI/nightly verification + production-config refusal list. (`f1fa3c1`)
+- ✅ **Security response headers + SECURITY.md** — `SecurityHeaders` middleware sets `nosniff` / `DENY-frame` / `no-referrer` / `default-src 'none'` CSP / `same-origin` CORP. HSTS gated on TLS via `r.TLS || X-Forwarded-Proto=https`. `SECURITY.md` documents reporting channel + 7-layer posture + auth model + audit + outbound SSRF guard + CI/nightly verification + production-config refusal list. (`f1fa3c1`)
+
+**Reference documentation:**
+
+- ✅ **`docs/reference/`** — 11 files (~2,700 lines) covering every subsystem in depth. Every diagram sourced from actual code with file:line citations. Numbered for recommended reading order: 00 system overview → 01 data pipeline → 02 auth → 03 math → 04 dealer model → 05 time machine → 06 alerts → 07 defense-in-depth → 08 deployment → 09 observability. README.md documents the citation contract + maintenance rules.
 
 **Backend test surface:**
 
