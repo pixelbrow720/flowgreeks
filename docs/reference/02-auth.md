@@ -1,6 +1,6 @@
 # 02 — API-key auth
 
-> Validated against commit `pending`.
+> Validated against commit `3e5b0ec`.
 >
 > Source files referenced throughout:
 > - [`internal/apikey/middleware.go`](../../internal/apikey/middleware.go) — Bearer / X-API-Key auth middleware

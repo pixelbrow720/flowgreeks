@@ -1,6 +1,6 @@
 # 07 — Defense in depth
 
-> Validated against commit `pending` (auth pivot to API keys).
+> Validated against commit `3e5b0ec` (auth pivot to API keys).
 
 Five layers, none sufficient on its own. The ranking is hostile-traffic order: the further down a request gets, the more layers it has bypassed.
 

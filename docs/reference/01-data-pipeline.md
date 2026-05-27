@@ -1,6 +1,6 @@
 # 01 — Data pipeline
 
-> Validated against commit `fb3ab84`.
+> Validated against commit `3e5b0ec`.
 
 ## End-to-end: tick → websocket client
 

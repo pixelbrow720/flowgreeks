@@ -1,6 +1,6 @@
 # Reference documentation
 
-> Detailed, validated reference for every subsystem in FlowGreeks. **Validated against commit `fb3ab84` (2026-05-27).**
+> Detailed, validated reference for every subsystem in FlowGreeks. **Validated against commit `3e5b0ec` (2026-05-27).**
 
 This folder is the deepest layer of project documentation. The other docs (in [`docs/`](../) one level up) cover roadmap, data model, compute model, architecture overview, openapi spec. This folder covers **how the implemented system actually works right now** — file by file, with line citations.
 
@@ -82,4 +82,4 @@ Before claiming this folder is current, verify:
 - [ ] Each cited line number `sed -n 'Np' <file>` still shows the expected content
 - [ ] No file in this folder references a struct, function, or type that has been renamed or deleted
 
-Last verification on commit `fb3ab84` — all green.
+Last verification on commit `3e5b0ec` — all green.
