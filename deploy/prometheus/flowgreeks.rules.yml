@@ -170,55 +170,56 @@ groups:
             the spot estimate is off, or the rate/yield assumption has
             drifted. Inspect a sample tick stream and DefaultSolverConfig.
 
-  # ───────────────────────────── Auth surface ─────────────────────────────
-  - name: flowgreeks-auth
+  # ───────────────────────────── API-key auth surface ────────────────────
+  - name: flowgreeks-apikey
     interval: 30s
     rules:
-      - alert: AuthLoginFailureBurst
+      - alert: APIKeyAuthFailureBurst
         expr: |
-          rate(flowgreeks_auth_login_attempts_total{result="fail"}[2m]) > 5
+          sum(rate(flowgreeks_apikey_auth_attempts_total{result=~"unknown|missing"}[2m])) > 5
         for: 2m
         labels:
           severity: warn
           service: api
         annotations:
-          summary: "Login failure rate > 5/s for 2m (possible brute force)"
+          summary: "API-key auth failure rate > 5/s for 2m"
           description: |
-            Sustained authentication failures across the fleet. The per-IP
-            RateLimiter and per-account lockout will throttle individuals;
-            this rule fires when the aggregate rate suggests a distributed
-            attempt. Inspect the audit log for unique IPs / emails being
-            tried, then consider a temporary CDN/WAF rule if it's a single
-            actor pool.
+            Sustained authentication failures across the fleet. Most
+            commonly: a misconfigured client cycling a stale or revoked
+            secret. Check the audit log for unique IPs / keys being
+            tried, then coordinate with flowjob.id if a real user is
+            stuck. Distributed scanning should already be throttled by
+            the per-IP fallback rate limiter — this rule fires when
+            the aggregate rate suggests a coordinated probe.
 
-      - alert: AuthLockoutTripBurst
+      - alert: APIKeyRevokedKeyAttempts
         expr: |
-          rate(flowgreeks_auth_account_lockouts_total[5m]) > 0.5
+          increase(flowgreeks_apikey_auth_attempts_total{result="revoked"}[5m]) > 3
         for: 5m
         labels:
           severity: page
           service: api
         annotations:
-          summary: "Account lockouts tripping > 0.5/s for 5m"
+          summary: "Revoked API key still being presented (>3 attempts in 5m)"
           description: |
-            Multiple accounts are crossing the LockoutThreshold within a
-            short window. This usually means a credential-stuffing run is
-            in progress. Check the audit log for the account list — a
-            handful of accounts is normal background; a flood means a
-            breached password list is being tested.
+            A key that flowjob.id has revoked is still being used by a
+            client. Either the client hasn't picked up the revocation
+            yet (transient — verify by checking the parent_user_id in
+            the audit log) or the secret has been leaked and the
+            attacker is still trying. Investigate the audit log for
+            the time window.
 
-      - alert: AuthRefreshReuseDetected
+      - alert: APIKeyRateLimitedBurst
         expr: |
-          increase(flowgreeks_auth_refresh_attempts_total{result="reuse_detected"}[5m]) > 0
-        for: 0m
+          rate(flowgreeks_apikey_rate_limited_total[5m]) > 1
+        for: 10m
         labels:
-          severity: page
+          severity: warn
           service: api
         annotations:
-          summary: "Refresh-token reuse detected (token leak suspected)"
+          summary: "Per-key rate limit tripping > 1/s for 10m"
           description: |
-            A refresh token that had already been rotated was presented
-            again. The family was revoked automatically — the legitimate
-            user will be force-logged-out — but the underlying leak may
-            persist (XSS, malware, copy-paste of dev tokens, etc).
-            Investigate the audit log for the user_id and time window.
+            Either a client is misbehaving or a tier's rate budget is
+            too tight. Check which key id is hitting it via the audit
+            log; coordinate with flowjob.id to upgrade the rate budget
+            or rate-limit the client side.

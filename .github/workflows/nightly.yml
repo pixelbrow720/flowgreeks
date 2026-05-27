@@ -28,9 +28,7 @@ jobs:
           cache: true
 
       - name: prepare .env
-        run: |
-          cp .env.example .env
-          go run ./scripts/jwt_secret -raw >> .env
+        run: cp .env.example .env
 
       - name: bring up demo stack
         run: |

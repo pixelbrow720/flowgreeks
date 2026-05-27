@@ -11,7 +11,7 @@ import (
 	"time"
 
 	"flowgreeks/internal/alerts"
-	"flowgreeks/internal/auth"
+	"flowgreeks/internal/apikey"
 	"flowgreeks/internal/feed"
 
 	"github.com/go-chi/chi/v5"
@@ -22,38 +22,44 @@ import (
 //
 // Endpoints (all rooted under /api/alerts):
 //
-//	GET    /api/alerts/rules           — list rules for current user
+//	GET    /api/alerts/rules           — list rules for current key
 //	POST   /api/alerts/rules           — create or replace a rule
 //	DELETE /api/alerts/rules/{id}      — remove a rule
 //
-// User identity is taken from JWT claims when present (auth.Middleware
-// mounted on the protected group); X-User-ID stays as a dev escape hatch
-// for AUTH_ENABLED=false.
+// Owner identity is taken from the resolved APIKey in context (set by
+// apikey.Middleware) — the parent_user_id field if present, falling
+// back to the key id stringified. Rules are scoped to that owner so
+// one tenant can't see / mutate another's rules.
 type AlertHandlers struct {
 	Engine *alerts.Engine
-	Audit  auth.AuditSink // optional; nil = no audit logging
+	Audit  apikey.AuditSink // optional; nil = no audit logging
 }
 
-// MountAlerts registers the alerts REST surface.
+// Mount registers the alerts REST surface.
 func (h *AlertHandlers) Mount(r chi.Router) {
 	r.Get("/api/alerts/rules", h.list)
 	r.Post("/api/alerts/rules", h.upsert)
 	r.Delete("/api/alerts/rules/{id}", h.delete)
 }
 
-// callerUserID resolves the requesting user's id, preferring JWT claims
-// (when auth.Middleware is mounted) over the X-User-ID header. The
-// header path stays as a dev-mode escape hatch but is rejected when
-// the request is in an authenticated scope, so a logged-in user can't
-// spoof someone else's id by setting the header on their browser fetch.
-func callerUserID(r *http.Request) string {
-	if c, ok := auth.FromContext(r.Context()); ok {
-		return strconv.FormatInt(c.UserID, 10)
+// callerOwnerID resolves the requesting tenant's id from the resolved
+// API key. parent_user_id wins when set (correlation with flowjob.id);
+// otherwise falls back to the stringified key id.
+//
+// X-User-ID header is honoured ONLY when no API key was resolved, as
+// a development escape hatch when APIKEY_ENABLED=false. A logged-in
+// caller cannot spoof someone else's tenant by setting the header.
+func callerOwnerID(r *http.Request) string {
+	if k, ok := apikey.FromContext(r.Context()); ok {
+		if k.ParentUserID != "" {
+			return k.ParentUserID
+		}
+		return strconv.FormatInt(k.ID, 10)
 	}
 	return r.Header.Get("X-User-ID")
 }
 
-// list serves the rules belonging to the requesting user, paginated.
+// list serves the rules belonging to the requesting owner, paginated.
 //
 // Query params:
 //   ?limit=N   default 50, max 200
@@ -65,10 +71,10 @@ func callerUserID(r *http.Request) string {
 // The shape is consistent across pages so a frontend can render
 // "showing 1-25 of 312" without juggling header parsing.
 func (h *AlertHandlers) list(w http.ResponseWriter, r *http.Request) {
-	userID := callerUserID(r)
+	owner := callerOwnerID(r)
 	limit := parseQueryInt(r, "limit", 50, 1, 200)
 	offset := parseQueryInt(r, "offset", 0, 0, 1<<31-1)
-	rules, total := h.Engine.ListRulesPage(userID, offset, limit)
+	rules, total := h.Engine.ListRulesPage(owner, offset, limit)
 	resp := struct {
 		Rules  []alerts.Rule `json:"rules"`
 		Total  int           `json:"total"`
@@ -109,9 +115,9 @@ func parseQueryInt(r *http.Request, key string, def, min, max int) int {
 }
 
 func (h *AlertHandlers) upsert(w http.ResponseWriter, r *http.Request) {
-	userID := callerUserID(r)
-	if userID == "" {
-		writeJSONError(w, http.StatusUnauthorized, "missing X-User-ID")
+	owner := callerOwnerID(r)
+	if owner == "" {
+		writeJSONError(w, http.StatusUnauthorized, "missing API key")
 		return
 	}
 	body, err := io.ReadAll(io.LimitReader(r.Body, 16*1024))
@@ -129,7 +135,7 @@ func (h *AlertHandlers) upsert(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "id and symbol are required")
 		return
 	}
-	rule.UserID = userID
+	rule.UserID = owner
 	h.Engine.AddRule(rule)
 	h.audit(r, "alert.rule.upsert", "id="+rule.ID+" symbol="+rule.Symbol.String())
 	w.WriteHeader(http.StatusNoContent)
@@ -150,30 +156,30 @@ func (h *AlertHandlers) delete(w http.ResponseWriter, r *http.Request) {
 }
 
 // audit emits a structured event for alert-rule mutations. Same sink
-// the auth handlers use, so login + rule-edit history live on the same
-// log stream and ship to one SIEM rule.
+// the apikey middleware uses, so auth + rule-edit history live on the
+// same log stream and ship to one SIEM rule.
 func (h *AlertHandlers) audit(r *http.Request, kind string, detail string) {
 	if h.Audit == nil {
 		return
 	}
-	uid := int64(0)
-	email := ""
-	if c, ok := auth.FromContext(r.Context()); ok {
-		uid = c.UserID
+	var keyID int64
+	var parent string
+	if k, ok := apikey.FromContext(r.Context()); ok {
+		keyID = k.ID
+		parent = k.ParentUserID
 	}
-	h.Audit.Emit(r.Context(), auth.AuditEvent{
-		Kind:       auth.AuditKind(kind),
-		UserID:     uid,
-		Email:      email,
-		IP:         clientIP(r),
-		UserAgent:  r.UserAgent(),
-		Detail:     detail,
-		OccurredAt: timeNow(),
+	h.Audit.Emit(r.Context(), apikey.AuditEvent{
+		Kind:         apikey.AuditKind(kind),
+		KeyID:        keyID,
+		ParentUserID: parent,
+		IP:           clientIP(r),
+		UserAgent:    r.UserAgent(),
+		Detail:       detail,
+		OccurredAt:   timeNow(),
 	})
 }
 
-// clientIP returns the best-effort client address. Mirrors the auth
-// package helper so we don't have to export private auth internals.
+// clientIP returns the best-effort client address.
 func clientIP(r *http.Request) string {
 	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
 		if i := strings.IndexByte(xff, ','); i > 0 {
@@ -184,8 +190,7 @@ func clientIP(r *http.Request) string {
 	return r.RemoteAddr
 }
 
-// timeNow is the package-level clock; tests may override it. Default
-// is time.Now via init below.
+// timeNow is the package-level clock; tests may override it.
 var timeNow = func() time.Time { return time.Now() }
 
 // BrokerSink delivers Triggers to the api Broker as StateKindAlert

@@ -1,12 +1,14 @@
 // Package main runs the FlowGreeks API server.
 //
 // Responsibilities:
-//   - REST endpoints: /api/snapshot/{symbol}, /api/levels/{symbol}
-//   - WebSocket fanout: /ws/live
+//   - REST endpoints: /api/snapshot/{symbol}, /api/levels/{symbol}, /api/simulate, /api/alerts/*, /api/backtest/run
+//   - WebSocket fanout: /ws/live, /ws/replay/{id}
 //   - Subscribes to NATS `state.>` stream and serves cached + live data
-//   - /health, /metrics
+//   - /health, /health/live, /health/ready, /metrics
 //
-// Auth + rate limit land in M6.
+// FlowGreeks runs as an add-on inside flowjob.id — the parent site
+// owns user accounts and billing. This binary authenticates inbound
+// traffic via opaque API keys provisioned by the parent site.
 package main
 
 import (
@@ -23,7 +25,7 @@ import (
 
 	"flowgreeks/internal/alerts"
 	"flowgreeks/internal/api"
-	"flowgreeks/internal/auth"
+	"flowgreeks/internal/apikey"
 	"flowgreeks/internal/bus"
 	"flowgreeks/internal/config"
 	"flowgreeks/internal/logger"
@@ -117,12 +119,10 @@ func main() {
 	r.Get("/health/ready", readinessHandler(nc, cfg, &draining))
 	r.Method(http.MethodGet, "/metrics", promhttp.Handler())
 
-	// Auth issuer is set up first so we can decide whether protected
-	// routes get gated. JWT_SECRET present + AUTH_ENABLED=true → gate
-	// the mutating + user-scoped surface. JWT_SECRET present alone
-	// (AUTH_ENABLED=false) → /auth/* works for development but no
-	// gating is applied. JWT_SECRET missing → no auth at all.
-	authIssuer := setupAuth(rootCtx, cfg, log, r, sharedPool)
+	// API-key auth setup. Returns the configured middleware (or nil
+	// when no Postgres pool is available — protected routes degrade
+	// to "open" in that case so dev still works without a database).
+	apiKeyMW, apiKeyLimiter, apiKeyAudit := setupAPIKey(rootCtx, cfg, log, sharedPool)
 
 	handlers := &api.Handlers{Cache: cache, Broker: broker}
 	handlers.MountPublic(r)
@@ -138,29 +138,25 @@ func main() {
 	}
 
 	// Protected surface: simulate, alerts CRUD, backtest run. When
-	// auth gating is on, every route inside this group requires a
-	// valid bearer token.
+	// the api-key gate is on, every route inside this group requires
+	// a valid API key in Authorization: Bearer <secret> or X-API-Key.
 	protected := chi.NewRouter()
-	if cfg.Auth.Enabled && authIssuer != nil {
-		protected.Use(auth.Middleware(authIssuer))
-		log.Info("auth gate ON — /api/simulate, /api/alerts, /api/backtest require Bearer token")
+	if cfg.APIKey.Enabled && apiKeyMW != nil {
+		protected.Use(apiKeyMW.Handler)
+		log.Info("api-key gate ON — /api/simulate, /api/alerts, /api/backtest require valid key")
 	} else {
-		log.Info("auth gate OFF — protected routes are open")
+		log.Info("api-key gate OFF — protected routes are open")
 	}
-	// Per-user rate limit on the protected surface. /api/simulate and
+	// Per-key rate limit on the protected surface. /api/simulate and
 	// /api/backtest each carry a 30s deadline server-side, so without
-	// a per-user gate a single account could fan out N concurrent
-	// requests and saturate compute. Generous default — 60 req / min,
-	// burst 30 — won't bother a real client; trips up obvious abuse.
-	apiLimiter := auth.NewRateLimiter(1.0, 30)
-	go func() {
-		<-rootCtx.Done()
-		apiLimiter.Close()
-	}()
-	protected.Use(apiLimiter.MiddlewareKeyed(auth.UserKeyOrIP))
+	// a per-key gate a single client could fan out N concurrent
+	// requests and saturate compute. Each APIKey carries its own RPS
+	// + burst so the parent site can provision tier-specific budgets.
+	if apiKeyLimiter != nil {
+		protected.Use(apiKeyLimiter.Middleware(apiKeyAudit))
+	}
 	handlers.MountProtected(protected)
-	auditSink := auth.NewSlogAuditSink(log.With("component", "audit"))
-	(&api.AlertHandlers{Engine: alertEng, Audit: auditSink}).Mount(protected)
+	(&api.AlertHandlers{Engine: alertEng, Audit: apiKeyAudit}).Mount(protected)
 	r.Mount("/", protected)
 
 	live := &api.LiveHandler{
@@ -184,7 +180,7 @@ func main() {
 
 	// Backtest endpoint — requires Postgres for the historical
 	// dealer_state_1s table compute writes. Mounted inside the
-	// protected group so AUTH_ENABLED=true gates it too.
+	// protected group so APIKEY_ENABLED=true gates it too.
 	if sharedPool != nil {
 		(&api.BacktestHandlers{Pool: sharedPool}).Mount(protected)
 		log.Info("backtest endpoint mounted")
@@ -358,45 +354,32 @@ func readinessHandlerFor(natsCheck func() (bool, string),
 	return readinessHandlerForState(nil, natsCheck, postgresCheck)
 }
 
-// setupAuth mounts /auth/{signup,login,me} when JWT_SECRET is set and
-// the shared pool is healthy. Returns the issuer (or nil when auth is
-// disabled). Pool lifetime is owned by main; setupAuth doesn't close it.
-func setupAuth(ctx context.Context, cfg *config.Config, log *slog.Logger, r chi.Router, pool *pgxpool.Pool) *auth.Issuer {
-	if cfg.Auth.JWTSecret == "" {
-		log.Info("auth disabled (no JWT_SECRET set)")
-		return nil
-	}
-	if pool == nil {
-		log.Warn("auth disabled (no postgres pool)")
-		return nil
-	}
-	issuer := auth.NewIssuer(cfg.Auth.JWTSecret)
-	store := auth.NewPgStore(pool)
-	refreshStore := auth.NewPgRefreshTokenStore(pool)
-	// Per-IP rate limit: 5 burst, refilled at 1 token / 12s. Keeps
-	// /signup and /login resilient to brute force without affecting
-	// legitimate one-off use.
-	limiter := auth.NewRateLimiter(1.0/12.0, 5)
+// setupAPIKey wires the API-key auth surface against the shared pool.
+// Returns (middleware, limiter, audit sink) — any may be nil when
+// pool isn't available, in which case the protected routes degrade
+// to "open".
+//
+// The middleware looks up keys against the api_keys table; the
+// limiter consumes the resolved APIKey from request context for
+// per-key budgets; the audit sink emits structured slog records for
+// every auth attempt.
+func setupAPIKey(ctx context.Context, cfg *config.Config, log *slog.Logger, pool *pgxpool.Pool) (*apikey.Middleware, *apikey.RateLimiter, apikey.AuditSink) {
+	audit := apikey.NewSlogAuditSink(log.With("component", "audit"))
+	limiter := apikey.NewRateLimiter()
 	go func() {
 		<-ctx.Done()
 		limiter.Close()
 	}()
-	h := &auth.Handlers{
-		Store:        store,
-		RefreshStore: refreshStore,
-		Issuer:       issuer,
-		Limiter:      limiter,
-		Audit:        auth.NewSlogAuditSink(log.With("component", "audit")),
+	if pool == nil {
+		log.Warn("api-key middleware disabled (no postgres pool)")
+		return nil, limiter, audit
 	}
-	h.Mount(r)
-	r.With(auth.Middleware(issuer)).Get("/auth/me", h.MeHandler())
-	log.Info("auth wired",
-		"enabled_gate", cfg.Auth.Enabled,
-		"rate_limit", "5/burst, 1/12s",
-		"access_ttl", auth.AccessTokenTTL.String(),
-		"refresh_ttl", auth.RefreshTokenTTL.String(),
+	store := apikey.NewPgStore(pool)
+	mw := apikey.NewMiddleware(store, audit)
+	log.Info("api-key wired",
+		"enabled_gate", cfg.APIKey.Enabled,
 	)
-	return issuer
+	return mw, limiter, audit
 }
 
 // setupReplayManager wires the dependencies a replay session needs:

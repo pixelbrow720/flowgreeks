@@ -98,12 +98,7 @@ jobs:
           cache: true
 
       - name: prepare .env
-        run: |
-          cp .env.example .env
-          # JWT secret has to satisfy the production guard if APP_ENV
-          # ever flips; keep dev defaults but generate a real secret
-          # so the demo profile never starts from the placeholder.
-          go run ./scripts/jwt_secret -raw >> .env
+        run: cp .env.example .env
 
       - name: build images + bring up demo stack
         run: |

@@ -14,37 +14,48 @@ Expect an acknowledgement within 72 hours and an initial assessment within 7 day
 
 This project is pre-1.0. Only the `main` branch is supported. Security fixes land on `main` and ship in the next tagged release.
 
+## Auth model
+
+FlowGreeks runs as an add-on inside flowjob.id. The parent site owns user accounts, billing, and add-on activation. This binary authenticates inbound requests with **opaque API keys** provisioned by the parent site — there is no signup, no password, no refresh token, no per-account lockout, no tier gating here.
+
+Wire format:
+
+```
+Authorization: Bearer <secret>
+                 -- or --
+X-API-Key: <secret>
+```
+
+Bearer wins when both are present. The secret is a 32-byte random hex (64 chars). Server-side we only ever store its SHA-256 digest — a snapshot of `api_keys` is useless on its own for forging sessions.
+
+Per-key budgets (`rate_limit_rps`, `rate_burst`) live on the row, so the parent site can provision tier-specific budgets without redeploying this binary. Anonymous (no key resolved) traffic falls back to per-IP at 1 rps / 30 burst.
+
+Keys revoke on demand (`api_keys.revoked_at`) and optionally expire (`api_keys.expires_at`). Both checks happen on every request.
+
 ## Defense-in-depth posture
 
-The api binary applies six layered defenses for inbound traffic. None of them are sufficient on their own; together they make the surface very expensive to attack:
+The api binary applies five layered defenses for inbound traffic:
 
 | Layer | What it protects against | Where it lives |
 |---|---|---|
-| Per-IP rate limit on `/auth/*` | Brute-force from a single IP | `internal/auth/ratelimit.go` |
-| Per-user rate limit on protected REST | Single-account-DoS via concurrent /api/simulate, /api/backtest | `auth.RateLimiter.MiddlewareKeyed` in `cmd/api/main.go` |
-| Account lockout after 10 failed logins | Distributed credential-stuffing rotating IPs against the same email | `internal/auth/store.go`, migration 0007 |
-| Refresh-token family revocation | Replay of a leaked refresh token | `internal/auth/refresh.go`, migration 0006 |
-| HTTP body cap (1 MiB) + WS read limits | Hostile clients pinning server memory | `internal/api/bodylimit.go`, `c.SetReadLimit` in WS handlers |
+| API-key middleware | Anonymous access to protected REST + WS surface | `internal/apikey/middleware.go` |
+| Per-key rate limit | Single-client DoS via concurrent /api/simulate or /api/backtest | `internal/apikey/ratelimit.go` |
+| HTTP body cap (1 MiB) + WS read limits (1–4 KiB) | Hostile clients pinning server memory | `internal/api/bodylimit.go`, `c.SetReadLimit` in WS handlers |
 | Security response headers (HSTS / CSP / nosniff / DENY-frame) | Browser-side attacks (clickjack, MIME confusion, mixed-content) | `internal/api/security_headers.go` |
-
-## Auth model
-
-- **Access tokens** — JWT HS256, pinned to issuer `flowgreeks`, 1h TTL. Stateless verification.
-- **Refresh tokens** — opaque 32-byte random hex, server-stores SHA-256 hash only. 30d TTL with rotation on every use. Replay of a rotated token revokes the entire family (force-logout the legitimate user; canonical OAuth2 defense).
-- **Passwords** — bcrypt at default cost. Plaintext never logged or returned beyond the signup/login boundary.
+| Audit log + Prometheus metrics + alert rules | Operator visibility into all auth-relevant events | `internal/apikey/audit.go`, `internal/apikey/metrics.go`, `deploy/prometheus/flowgreeks.rules.yml` |
 
 ## Audit + telemetry
 
-Every security-relevant event is emitted twice:
+Every auth event is emitted twice:
 
-1. **slog audit log** — structured records with `kind`, `user_id`, `email`, `ip`, `user_agent`, `detail`. WARN level for `refresh.reuse_detected`, `login.locked_trip`, `login.locked_out`. INFO otherwise.
-2. **Prometheus counters** — `flowgreeks_auth_{login,signup,refresh}_attempts_total{result=...}`, `flowgreeks_auth_account_lockouts_total`. Bounded cardinality (no per-user labels).
+1. **slog audit log** — structured records with `kind`, `key_id`, `parent_user_id`, `ip`, `user_agent`, `detail`. WARN level for anomalies (`apikey.auth.missing|unknown|revoked|expired|lookup_failed|rate_limited`); INFO for `apikey.auth.ok`.
+2. **Prometheus counters** — `flowgreeks_apikey_auth_attempts_total{result=ok|missing|unknown|revoked|expired|lookup_error}`, `flowgreeks_apikey_rate_limited_total`, `flowgreeks_apikey_keys_revoked_total`. Bounded cardinality (no per-key labels).
 
-Pair with the `deploy/prometheus/flowgreeks.rules.yml` rules — `AuthLoginFailureBurst`, `AuthLockoutTripBurst`, and `AuthRefreshReuseDetected` will page on suspicious patterns.
+Pair with the `deploy/prometheus/flowgreeks.rules.yml` rules — `APIKeyAuthFailureBurst`, `APIKeyRevokedKeyAttempts`, and `APIKeyRateLimitedBurst` will page on suspicious patterns.
 
 ## Outbound safety
 
-- **Webhook delivery** — `internal/alerts/delivery.go` validates URLs at sink construction. `http(s)` only; blocks loopback, RFC 1918, link-local (incl. cloud metadata `169.254.169.254`), CGNAT, IPv6 ULA, and site-local ranges. Hostile alert rules fail on save, not on first fire.
+Webhook delivery (`internal/alerts/delivery.go`) validates URLs at sink construction. `http(s)` only; blocks loopback, RFC 1918, link-local (incl. cloud metadata `169.254.169.254`), CGNAT, IPv6 ULA, and site-local ranges. Hostile alert rules fail on save, not on first fire.
 
 ## Continuous verification
 
@@ -66,13 +77,13 @@ See `.github/workflows/test.yml` and `.github/workflows/nightly.yml`.
 
 The `cmd/api` binary refuses to boot under `APP_ENV=production` if any of the following are true (`internal/config/config.go`):
 
-- `JWT_SECRET` is empty, the dev placeholder, or shorter than 32 chars
 - `POSTGRES_PASSWORD` is the dev default
-- `LOG_LEVEL` is `debug`
+- `APIKEY_ENABLED=false` (would leave the protected surface open)
+- `LOG_LEVEL=debug` (debug logs may leak Authorization headers)
 - `API_CORS_ORIGINS` is empty (would default-deny everything anyway, but the explicit refusal catches misconfigured deploys)
 
-Generate a real JWT secret via `go run ./scripts/jwt_secret -raw`.
+API keys are provisioned by flowjob.id; this binary does not mint them.
 
 ## Out of scope
 
-We have not yet engaged a third-party pentester; that is recommended pre-public-launch and tracked in `docs/REVIEW.md` deferred items. Until then, the posture above is internal-review level.
+We have not yet engaged a third-party pentester; that is recommended pre-public-launch. Until then, the posture above is internal-review level.

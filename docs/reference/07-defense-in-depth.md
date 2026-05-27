@@ -1,8 +1,8 @@
 # 07 — Defense in depth
 
-> Validated against commit `fb3ab84`.
+> Validated against commit `pending` (auth pivot to API keys).
 
-Seven layers, none sufficient on its own. The ranking is hostile-traffic order: the further left a request gets, the more layers it has bypassed.
+Five layers, none sufficient on its own. The ranking is hostile-traffic order: the further down a request gets, the more layers it has bypassed.
 
 ```
                         ┌────────────────────────────────────────────────┐
@@ -10,94 +10,62 @@ Seven layers, none sufficient on its own. The ranking is hostile-traffic order: 
                         └────────────────────────────────────────────────┘
                                                  │
    ── Layer 1 ────────────────────────────────────────────────────────────
-                       Per-IP rate limit on /auth/*
-                       (5-burst, ~12s refill)
+                       API-key middleware
+                       (Bearer / X-API-Key → SHA-256 → api_keys lookup;
+                        revoked / expired keys 401 immediately)
                                                  │
    ── Layer 2 ────────────────────────────────────────────────────────────
-                       Per-user rate limit on protected REST
-                       (60/min, burst 30; falls through to per-IP for anon)
+                       Per-key rate limit
+                       (rate_limit_rps + rate_burst on the api_keys row;
+                        anonymous fallback per-IP at 1 rps / 30 burst)
                                                  │
    ── Layer 3 ────────────────────────────────────────────────────────────
-                       Account lockout after 10 failed logins
-                       (15-min temporary lock; correct password also refused)
-                                                 │
-   ── Layer 4 ────────────────────────────────────────────────────────────
-                       Refresh-token family revocation
-                       (replay of rotated token kills entire family)
-                                                 │
-   ── Layer 5 ────────────────────────────────────────────────────────────
                        HTTP body cap (1 MiB) + WS read limits (1–4 KiB)
                        (a hostile client can't pin server memory)
                                                  │
-   ── Layer 6 ────────────────────────────────────────────────────────────
+   ── Layer 4 ────────────────────────────────────────────────────────────
                        Security response headers
                        (HSTS, CSP, nosniff, DENY-frame, no-referrer, CORP)
                                                  │
-   ── Layer 7 ────────────────────────────────────────────────────────────
+   ── Layer 5 ────────────────────────────────────────────────────────────
                        Audit log + Prometheus metrics + alert rules
                        (paged escalation on suspicious patterns)
                                                  │
                                               handler
 ```
 
-## Layer 1 — Per-IP rate limit on `/auth/*`
+## Layer 1 — API-key middleware
 
 ```
-Source:   internal/auth/ratelimit.go (RateLimiter)
-Wired:    cmd/api/main.go setupAuth — h.Limiter = NewRateLimiter(1.0/12.0, 5)
-Applies:  /auth/signup, /auth/login   (Handlers.rateLimited middleware)
+Source:   internal/apikey/middleware.go
+Wired:    cmd/api/main.go setupAPIKey → apiKeyMW.Handler on protected sub-router
+Applies:  /api/simulate/{symbol}, /api/alerts/*, /api/backtest/run
+          (and anything else mounted on the protected router)
 ```
 
-Token-bucket per remote IP. 5-burst with ~12s refill — generous enough that a real human never trips it; trips a brute-force attack on the second guess. Returns `429 Too Many Requests` + `Retry-After`.
+Inbound `Authorization: Bearer <secret>` or `X-API-Key: <secret>` is hashed with SHA-256 and looked up against the `api_keys` table. Revoked rows (`revoked_at != NULL`) and expired rows (`now >= expires_at`) are refused with 401.
 
-Janitor goroutine evicts inactive buckets every 5 min ([`ratelimit.go:108`](../../internal/auth/ratelimit.go#L108)) so memory stays bounded.
+The lookup runs against the configured `Store` with a 2s `LookupTimeout` so a degraded Postgres can't tail-latency every request — it surfaces as 500 + `apikey.auth.lookup_error` instead.
 
-## Layer 2 — Per-user rate limit on protected REST
+`last_used_at` writes are coalesced to one per key per minute via `shouldTouch` so a hot client doesn't hammer Postgres on every request.
 
-```
-Source:   internal/auth/ratelimit.go (MiddlewareKeyed + UserKeyOrIP)
-Wired:    cmd/api/main.go — apiLimiter on the protected chi sub-router
-Applies:  /api/simulate, /api/alerts/*, /api/backtest/run
-```
+See [`02-auth.md`](02-auth.md) §"Per-request flow" for the full state diagram.
 
-Token-bucket keyed by JWT user id when claims are present, falls through to IP otherwise. 60/min, burst 30. Why a separate limit? Because `/api/backtest/run` carries a 30s server-side deadline; without per-user gating, a single account could fan out N concurrent backtest calls and saturate compute.
-
-Anonymous traffic (no claims, e.g. `AUTH_ENABLED=false`) inherits per-IP isolation as a fallback ([`ratelimit.go`](../../internal/auth/ratelimit.go) `UserKeyOrIP`).
-
-## Layer 3 — Account lockout
+## Layer 2 — Per-key rate limit
 
 ```
-Source:   internal/auth/store.go (RecordLoginFailure / RecordLoginSuccess)
-Wired:    Handlers.login enforces u.IsLocked(now) gate before VerifyPassword
-Schema:   migration 0007 — failed_login_count + locked_until
-Constants: LockoutThreshold=10, LockoutDuration=15min   (types.go)
+Source:   internal/apikey/ratelimit.go
+Wired:    cmd/api/main.go setupAPIKey returns *RateLimiter; protected.Use(limiter.Middleware(...))
+Applies:  /api/simulate/{symbol}, /api/alerts/*, /api/backtest/run
 ```
 
-Backstop for distributed credential-stuffing that rotates IPs against the same email. The per-IP limiter sees fresh IPs every attempt, so it never trips; the per-account counter accumulates regardless of source IP. After 10 failures the account is locked for 15 min; even the correct password is refused during the window. Audit + metrics emit `auth.login.locked_trip` (WARN) on the failing attempt that crossed the threshold, then `auth.login.locked_out` (WARN) on every subsequent attempt during the window.
+Token bucket keyed by `APIKey.ID` (resolved by Layer 1), with rate + burst sourced from the row. The parent site can provision tier-specific budgets without redeploying this binary — bucket params are read on every `Allow` call so a tier upgrade is hot-swappable.
 
-Fire ordering: lockout check fires **before** `VerifyPassword`:
-- avoids wasting bcrypt CPU on a locked account
-- denies the attacker a timing oracle that distinguishes "locked" from "wrong password"
+Anonymous traffic (no key resolved, e.g. `APIKEY_ENABLED=false` for local dev) falls back to per-IP at 1 rps / 30 burst, so the surface stays bounded even when Layer 1 is disabled.
 
-See [`02-auth.md`](02-auth.md) §"Login flow with lockout gate".
+`/api/simulate` and `/api/backtest/run` each carry a 30s server-side deadline. Without per-key gating, one client could fan out N concurrent requests and saturate compute.
 
-## Layer 4 — Refresh-token family revocation
-
-```
-Source:   internal/auth/refresh.go (ConsumeForRotation + RevokeFamily)
-Wired:    Handlers.refresh — Inactive branch revokes family + audit reuse_detected
-Schema:   migration 0006 — refresh_tokens.family_id
-```
-
-Canonical OAuth2 reuse-detection. Each refresh token carries `family_id` copied from its parent at rotation. `ConsumeForRotation` is a single `UPDATE … RETURNING` CAS — two concurrent calls with the same secret can both pass an earlier `Lookup`, but only one wins.
-
-When the loser sees `ErrRefreshTokenInactive` (or any later replayer presents an already-revoked token), the handler revokes the **entire family** via `RevokeFamily(family_id)`. The legitimate user is forced to log in again — the right outcome when a leak is suspected, since neither the attacker nor the legitimate holder can know which side has the leaked copy.
-
-Pages on `AuthRefreshReuseDetected` Prometheus alert (immediate, severity=page).
-
-See [`02-auth.md`](02-auth.md) §"Refresh rotation + reuse detection" for the CAS diagram.
-
-## Layer 5 — HTTP body + WS read limits
+## Layer 3 — Body + WS read caps
 
 ```
 Source:
@@ -115,11 +83,11 @@ Three caps. The HTTP cap is global; the WS caps are per-handler because the `cod
 | `/ws/live` inbound | 4 KiB | Inbound shapes are subscribe / unsubscribe JSON. |
 | `/ws/replay` inbound | 1 KiB | Inbound shapes are pause/resume/set_speed JSON. Even smaller. |
 
-Each handler also imposes its own tighter `io.LimitReader` (4–16 KiB on the auth + alerts paths) — defence-in-defence. Layer 5 is a fallback for any future route that forgets to set its own.
+Each handler also imposes its own tighter `io.LimitReader` (4–16 KiB). Layer 3 is the fallback for any future route that forgets to set its own.
 
-`http.MaxBytesReader` returns `*http.MaxBytesError` on overflow, which the JSON decoder surfaces as a 400 Bad Request — visible to the client; not silently truncated.
+`http.MaxBytesReader` returns `*http.MaxBytesError` on overflow, which the JSON decoder surfaces as a 400 — visible to the client; not silently truncated.
 
-## Layer 6 — Security response headers
+## Layer 4 — Security response headers
 
 ```
 Source:   internal/api/security_headers.go
@@ -130,37 +98,39 @@ Wired:    cmd/api/main.go — chi.Use(api.SecurityHeaders) before BodyLimit
 |---|---|---|
 | `X-Content-Type-Options` | `nosniff` | MIME-type confusion attacks |
 | `X-Frame-Options` | `DENY` | Clickjacking via iframe |
-| `Referrer-Policy` | `no-referrer` | Token leakage in `Referer` to outbound links |
-| `Content-Security-Policy` | `default-src 'none'; frame-ancestors 'none'` | Backs up X-Frame for modern browsers; api emits JSON only, no client-side execution context needed |
+| `Referrer-Policy` | `no-referrer` | Token leakage in `Referer` header to outbound links |
+| `Content-Security-Policy` | `default-src 'none'; frame-ancestors 'none'` | Backs up X-Frame for modern browsers; api emits JSON only |
 | `Cross-Origin-Resource-Policy` | `same-origin` | Backstop on cross-origin embed attempts |
 | `Strict-Transport-Security` | `max-age=31536000; includeSubDomains` (only when TLS) | Browser pin to HTTPS |
 
 HSTS is gated on `r.TLS != nil || X-Forwarded-Proto == "https"` so reverse-proxy deployments still flip it on, but local dev (`http://localhost`) doesn't get a header that would lock the browser into HTTPS for that hostname forever.
 
-CSP `default-src 'none'` is correct **for the api binary** — the api never serves HTML or executable content, only JSON. If a future binary serves a SPA, override there.
+CSP `default-src 'none'` is correct **for the api binary** — it never serves HTML or executable content. The flowjob.id host frontend serves the SPA and applies its own CSP there.
 
-## Layer 7 — Audit + metrics + alert rules
+## Layer 5 — Audit + metrics + alert rules
 
 ```
 Source:
-  internal/auth/audit.go        — AuditEvent + AuditSink + SlogAuditSink
-  internal/auth/metrics.go      — Prometheus counters
-  deploy/prometheus/flowgreeks.rules.yml — alert rules
+  internal/apikey/audit.go        — AuditEvent + AuditSink + SlogAuditSink
+  internal/apikey/metrics.go      — Prometheus counters
+  deploy/prometheus/flowgreeks.rules.yml — alert rules (flowgreeks-apikey group)
 ```
 
-Every security-relevant event lands in three places:
+Every auth event lands in three places:
 
-1. **slog audit log** (structured) — `kind`, `user_id`, `email`, `ip`, `user_agent`, `detail`, `occurred_at`. WARN on `refresh.reuse_detected`, `login.locked_trip`, `login.locked_out`. INFO otherwise.
-2. **Prometheus counter** — bounded cardinality (no per-user labels). Counter + result label only.
+1. **slog audit log** (structured) — `kind`, `key_id`, `parent_user_id`, `ip`, `user_agent`, `detail`, `occurred_at`. WARN on every anomalous kind (`missing`, `unknown`, `revoked`, `expired`, `lookup_failed`, `rate_limited`); INFO on `apikey.auth.ok`.
+2. **Prometheus counter** — bounded cardinality (no per-key labels). Counter + result label only.
 3. **Prometheus alert rule** — pages humans on rate-of-change thresholds.
 
 | Event | Audit kind | Counter | Alert rule |
 |---|---|---|---|
-| Login OK | `auth.login.ok` | `flowgreeks_auth_login_attempts_total{result=ok}` | — |
-| Login fail | `auth.login.fail` | `…{result=fail}` | `AuthLoginFailureBurst` (warn, > 5/s for 2m) |
-| Login lock trip | `auth.login.locked_trip` | `flowgreeks_auth_account_lockouts_total` | `AuthLockoutTripBurst` (page, > 0.5/s for 5m) |
-| Login locked-out | `auth.login.locked_out` | `…{result=locked}` | (rolls into LoginFailureBurst) |
-| Refresh reuse detected | `auth.refresh.reuse_detected` | `flowgreeks_auth_refresh_attempts_total{result=reuse_detected}` | `AuthRefreshReuseDetected` (page, immediate) |
+| Auth OK | `apikey.auth.ok` | `flowgreeks_apikey_auth_attempts_total{result=ok}` | — |
+| Missing creds | `apikey.auth.missing` | `…{result=missing}` | rolls into `APIKeyAuthFailureBurst` |
+| Unknown key | `apikey.auth.unknown` | `…{result=unknown}` | rolls into `APIKeyAuthFailureBurst` |
+| Revoked | `apikey.auth.revoked` | `…{result=revoked}` | `APIKeyRevokedKeyAttempts` (page) |
+| Expired | `apikey.auth.expired` | `…{result=expired}` | — |
+| Lookup failed | `apikey.auth.lookup_failed` | `…{result=lookup_error}` | (operator-defined SIEM rule) |
+| Rate limited | `apikey.auth.rate_limited` | `flowgreeks_apikey_rate_limited_total` | `APIKeyRateLimitedBurst` (warn) |
 | Webhook async error | — | `flowgreeks_alerts_webhook_async_errors_total` | (operator-defined SIEM rule) |
 
 The slog log is the audit trail (WHAT + WHO + WHEN); the metrics are the alert surface (HOW MUCH); the rules turn metrics into pages.
@@ -194,12 +164,12 @@ Returns `ErrWebhookBlockedTarget` from `NewWebhookSink` so a hostile rule fails 
 
 Not a runtime layer, but worth listing here. `cmd/api` refuses to boot under `APP_ENV=production` if any of the following hold ([`internal/config/config.go`](../../internal/config/config.go)):
 
-- `JWT_SECRET` empty, dev placeholder, or shorter than 32 chars
 - `POSTGRES_PASSWORD` is the dev default
-- `LOG_LEVEL=debug`
-- `API_CORS_ORIGINS` empty (would default-deny everything anyway, but the explicit refusal catches misconfigured deploys)
+- `APIKEY_ENABLED=false` (would leave the protected surface open)
+- `LOG_LEVEL=debug` (debug logs may leak Authorization headers)
+- `API_CORS_ORIGINS` is empty (would default-deny everything anyway, but the explicit refusal catches misconfigured deploys)
 
-`go run ./scripts/jwt_secret -raw` produces a real 32-byte secret to satisfy the guard.
+API keys themselves are provisioned by flowjob.id — this binary doesn't mint them, doesn't have an admin UI for them, and never sees them in plaintext outside the `apikey.Generate()` helper (which the parent site is expected to call when minting on its own infrastructure).
 
 ## What this section does **not** cover
 
@@ -213,13 +183,10 @@ Layer-specific tests:
 
 | Test | Covers |
 |---|---|
-| `TestRateLimiter_*` | Layer 1 + Layer 2 |
-| `TestLogin_AccountLockoutAfterRepeatedFails` | Layer 3 |
-| `TestLogin_SuccessClearsFailureCounter` | Layer 3 |
-| `TestRefresh_ReuseDetectionRevokesFamily` | Layer 4 |
-| `TestRefresh_DistinctLoginsHaveDistinctFamilies` | Layer 4 isolation |
-| HTTP body limit — implicit via `chi` middleware test, no dedicated test | Layer 5 |
-| `TestSecurityHeaders_BasicSet` | Layer 6 |
-| `TestSecurityHeaders_HSTSOnHTTPSForwarded` | Layer 6 TLS gate |
+| `TestMiddleware_*` | Layer 1 — Bearer / X-API-Key / unknown / revoked / expired |
+| `TestRateLimiter_*` + `TestRateLimiterMiddleware_*` | Layer 2 |
+| (HTTP body limit — implicit via chi middleware test) | Layer 3 |
+| `TestSecurityHeaders_BasicSet` | Layer 4 |
+| `TestSecurityHeaders_HSTSOnHTTPSForwarded` | Layer 4 TLS gate |
 | `TestNewWebhookSink_*` | SSRF guard |
-| `TestProductionConfigGuard_*` (in `internal/config`) | Production refusals |
+| `TestProductionConfigGuard_*` | Production refusals |

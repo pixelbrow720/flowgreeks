@@ -12,13 +12,14 @@
 
 ## Current state
 
-**Phase:** M0–M9 backend + post-M9 hardening (A–H) + observability + production-readiness pass + deep review + production-proven hardening — **✅ COMPLETE**
+**Phase:** M0–M9 backend + post-M9 hardening (A–H) + observability + production-readiness + deep review + production-proven hardening + **auth pivot to API keys** — **✅ COMPLETE**
 
-**Last session:** 2026-05-27 — User-driven hardening pass on top of the deep review, then "kelarkan semuanya" extension, then "lakukan semuanya sampai production-proven" final pass. Closed every doable gap from the deep-review deferred pile + added two backstop layers (account lockout, nightly ws_stress CI) + a final hardening pass (WS read limits, body cap, /health/live alias, auth metrics). Now sitting at 23 fixed deep-review findings + 8 hardening commits.
+**Last session:** 2026-05-27 — Auth pivot landed. FlowGreeks repositioned as an add-on inside flowjob.id; the parent site owns user accounts + billing. Removed `internal/auth/` (~1500 lines: signup/login/refresh/lockout/JWT) + migrations 0003/0005/0006/0007. Added `internal/apikey/` package with `Generate`/`HashSecret`/`Middleware`/`RateLimiter`/`AuditSink` + migration 0008 (`api_keys` table). Defense-in-depth dropped from 7 layers to 5 — no more account lockout / refresh rotation / per-user rate limit since there are no user accounts. New per-key rate limit reads `rate_limit_rps` + `rate_burst` straight off the `api_keys` row so flowjob.id can hot-swap tier budgets without redeploying this binary.
 
 **Latest commit head:**
 
 ```
+(pending — auth pivot commit)
 8d36519 feat(api,auth): WS read limits + body cap + /health/live + auth metrics
 f7e9c95 docs: refresh CHANGELOG/PROGRESS/REVIEW/HANDOFF for backstop layer
 a7b8a78 test(databento): cover dbnFixedString + resolveSymbol edge cases
@@ -41,7 +42,6 @@ b3748e7 fix(store,synthetic): final-flush context + lifecycle + close race
 e93fecb feat(config): postgres pool tuning from env
 e561def feat(alerts,api): paginate /api/alerts/rules
 ca78e40 ci: smoke job that runs docker compose --profile demo + smoke-e2e
-9e463b0 feat(auth): refresh tokens with rotation + revocation
 c3d4eda feat(api): WS resume — push cached snapshots on subscribe
 f559570 feat(trace): distributed trace id across HTTP + NATS
 ```

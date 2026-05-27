@@ -22,12 +22,17 @@ type Config struct {
 	NATS      NATSConfig
 	API       APIConfig
 	Log       LogConfig
-	Auth      AuthConfig
+	APIKey    APIKeyConfig
 }
 
-type AuthConfig struct {
-	JWTSecret string // HS256 secret; required when auth is enabled
-	Enabled   bool   // false in early dev so frontend can hit api without auth
+// APIKeyConfig controls the API-key auth surface. FlowGreeks runs as
+// an add-on inside flowjob.id — there are no user accounts here.
+// Inbound requests carry an opaque key provisioned by the parent site.
+//
+// When Enabled=true the protected REST + WS surface requires a valid
+// key; when false the routes are open (development).
+type APIKeyConfig struct {
+	Enabled bool
 }
 
 type DatabentoConfig struct {
@@ -129,9 +134,8 @@ func Load() (*Config, error) {
 			Level:  getEnv("LOG_LEVEL", "info"),
 			Format: getEnv("LOG_FORMAT", "json"),
 		},
-		Auth: AuthConfig{
-			JWTSecret: os.Getenv("JWT_SECRET"),
-			Enabled:   getEnv("AUTH_ENABLED", "false") == "true",
+		APIKey: APIKeyConfig{
+			Enabled: getEnv("APIKEY_ENABLED", "false") == "true",
 		},
 	}
 
@@ -213,10 +217,9 @@ func (c *Config) validate() error {
 // public deployments. Each rule traces back to a specific failure mode:
 //
 //   - dev DB password leaks via .env.example into a prod env file
-//   - JWT_SECRET shorter than 32 chars is brute-forceable
 //   - empty CORS origin list = wildcard, anyone hits the api
-//   - debug log level leaks bearer tokens / payloads to disk
-//   - auth gate accidentally left off after a deploy
+//   - debug log level leaks tokens / payloads to disk
+//   - api-key gate accidentally left off after a deploy
 func (c *Config) validateProduction() error {
 	var problems []string
 
@@ -229,14 +232,10 @@ func (c *Config) validateProduction() error {
 		problems = append(problems, "POSTGRES_PASSWORD is the dev default")
 	}
 
-	// Auth: when enabled, secret must be sufficiently long.
-	if c.Auth.Enabled {
-		if len(c.Auth.JWTSecret) < 32 {
-			problems = append(problems, "JWT_SECRET must be ≥32 chars when AUTH_ENABLED=true")
-		}
-		if c.Auth.JWTSecret == "change-me-to-a-32-char-or-longer-random-string" {
-			problems = append(problems, "JWT_SECRET is the .env.example placeholder")
-		}
+	// API-key gate must be ON in production. Otherwise the protected
+	// surface is open to the world.
+	if !c.APIKey.Enabled {
+		problems = append(problems, "APIKEY_ENABLED must be true in production")
 	}
 
 	// CORS: empty list = allow any origin in our middleware. Fine for

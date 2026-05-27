@@ -7,9 +7,9 @@ import (
 
 func TestValidateProduction_RejectsDevDefaults(t *testing.T) {
 	cases := []struct {
-		name     string
-		mutate   func(*Config)
-		wantErr  string
+		name    string
+		mutate  func(*Config)
+		wantErr string
 	}{
 		{
 			name:    "dev_password",
@@ -20,6 +20,7 @@ func TestValidateProduction_RejectsDevDefaults(t *testing.T) {
 			name: "missing_cors",
 			mutate: func(c *Config) {
 				c.Postgres.Password = "real-secret"
+				c.APIKey.Enabled = true
 				c.API.CORSOrigins = nil
 			},
 			wantErr: "API_CORS_ORIGINS must be set",
@@ -28,30 +29,20 @@ func TestValidateProduction_RejectsDevDefaults(t *testing.T) {
 			name: "debug_log",
 			mutate: func(c *Config) {
 				c.Postgres.Password = "real-secret"
+				c.APIKey.Enabled = true
 				c.API.CORSOrigins = []string{"https://flowgreeks.com"}
 				c.Log.Level = "debug"
 			},
 			wantErr: "LOG_LEVEL=debug",
 		},
 		{
-			name: "short_jwt_secret",
+			name: "apikey_gate_off",
 			mutate: func(c *Config) {
 				c.Postgres.Password = "real-secret"
 				c.API.CORSOrigins = []string{"https://flowgreeks.com"}
-				c.Auth.Enabled = true
-				c.Auth.JWTSecret = "too-short"
+				c.APIKey.Enabled = false
 			},
-			wantErr: "JWT_SECRET must be ≥32 chars",
-		},
-		{
-			name: "placeholder_jwt_secret",
-			mutate: func(c *Config) {
-				c.Postgres.Password = "real-secret"
-				c.API.CORSOrigins = []string{"https://flowgreeks.com"}
-				c.Auth.Enabled = true
-				c.Auth.JWTSecret = "change-me-to-a-32-char-or-longer-random-string"
-			},
-			wantErr: "placeholder",
+			wantErr: "APIKEY_ENABLED must be true",
 		},
 	}
 	for _, tc := range cases {
@@ -73,8 +64,7 @@ func TestValidateProduction_AcceptsClean(t *testing.T) {
 	c := baselineProdConfig()
 	c.Postgres.Password = "very-real-secret"
 	c.API.CORSOrigins = []string{"https://flowgreeks.com"}
-	c.Auth.Enabled = true
-	c.Auth.JWTSecret = "0123456789abcdef0123456789abcdef" // 32 chars
+	c.APIKey.Enabled = true
 	c.Log.Level = "info"
 	if err := c.validate(); err != nil {
 		t.Fatalf("clean prod config rejected: %v", err)
@@ -88,6 +78,7 @@ func TestValidate_DevModeSkipsProductionGuard(t *testing.T) {
 	c.Postgres.Password = "flowgreeks_dev_only"
 	c.API.CORSOrigins = nil
 	c.Log.Level = "debug"
+	c.APIKey.Enabled = false
 	if err := c.validate(); err != nil {
 		t.Fatalf("dev mode rejected: %v", err)
 	}

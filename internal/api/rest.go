@@ -33,9 +33,9 @@ func (h *Handlers) MountPublic(r chi.Router) {
 }
 
 // MountProtected registers routes that perform real work and should
-// be gated when AUTH_ENABLED=true. The api binary wraps the chi.Router
-// passed here with auth.Middleware(issuer); during dev (auth disabled)
-// it's just the root router and these routes stay open.
+// be gated when APIKEY_ENABLED=true. The api binary wraps the chi.Router
+// passed here with apikey.Middleware; during dev (gate disabled) it's
+// just the root router and these routes stay open.
 func (h *Handlers) MountProtected(r chi.Router) {
 	r.Post("/api/simulate/{symbol}", h.simulate)
 }

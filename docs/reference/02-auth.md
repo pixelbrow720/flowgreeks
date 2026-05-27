@@ -1,361 +1,192 @@
-# 02 — Auth
+# 02 — API-key auth
 
-> Validated against commit `fb3ab84`.
+> Validated against commit `pending`.
 >
 > Source files referenced throughout:
-> - [`internal/auth/handlers.go`](../../internal/auth/handlers.go) — HTTP handlers
-> - [`internal/auth/jwt.go`](../../internal/auth/jwt.go) — Issuer + Verify
-> - [`internal/auth/store.go`](../../internal/auth/store.go) — `users` persistence
-> - [`internal/auth/refresh.go`](../../internal/auth/refresh.go) — refresh token persistence + `ConsumeForRotation`
-> - [`internal/auth/audit.go`](../../internal/auth/audit.go) — `AuditEvent` + `AuditSink`
-> - [`internal/auth/metrics.go`](../../internal/auth/metrics.go) — Prometheus counters
-> - [`internal/auth/ratelimit.go`](../../internal/auth/ratelimit.go) — per-IP + per-user limiter
+> - [`internal/apikey/middleware.go`](../../internal/apikey/middleware.go) — Bearer / X-API-Key auth middleware
+> - [`internal/apikey/store.go`](../../internal/apikey/store.go) — `api_keys` persistence
+> - [`internal/apikey/ratelimit.go`](../../internal/apikey/ratelimit.go) — per-key token bucket
+> - [`internal/apikey/audit.go`](../../internal/apikey/audit.go) — `AuditEvent` + `AuditSink`
+> - [`internal/apikey/metrics.go`](../../internal/apikey/metrics.go) — Prometheus counters
+> - [`internal/apikey/types.go`](../../internal/apikey/types.go) — `APIKey` type + `Generate` / `HashSecret`
 
-## Session model
+## Why this looks different from a typical auth section
 
-```
-                                        access JWT (HS256, issuer=flowgreeks, 1h TTL)
-                                        ────────────────────────────────────────────► stateless
-                                        ────────────────────────────────────────────► used as Bearer
-                                                                                      verified by
-                                                                                      auth.Middleware
-                                        ▲
-                                        │
-                            issued by   │
-                            Issuer.Issue (jwt.go)
-                                        │
-                                        │
-client ──── login/signup/refresh ──────►┤
-                                        │
-                            issued by   │
-                            generateRefreshSecret (refresh.go:170)
-                                        │
-                                        ▼
-                                        refresh secret (32 random bytes hex, 30d TTL)
-                                        ────────────────────────────────────────────► stored as
-                                                                                      SHA-256 hash in
-                                                                                      refresh_tokens
-                                                                                      with family_id
+FlowGreeks runs as an add-on inside flowjob.id. The parent site owns user accounts, billing, and add-on activation; this binary only authenticates inbound requests against **opaque API keys** provisioned by the parent site.
 
-                                        carries family_id from prior token (or
-                                        own row id when first in family)
-```
+There is no signup, no password, no refresh token, no per-account lockout, no tier gating here. If you're looking for those, they belong on the parent site, not in this codebase.
 
-Two TTL constants in [`jwt.go`](../../internal/auth/jwt.go):
+## Wire format
 
 ```
-AccessTokenTTL  = 1 * time.Hour
-RefreshTokenTTL = 30 * 24 * time.Hour
+Authorization: Bearer <secret>
+                 -- or --
+X-API-Key: <secret>
 ```
 
-## Sign-up flow
+`extractSecret` ([`middleware.go`](../../internal/apikey/middleware.go)) tries Bearer first, then X-API-Key. Both paths land at the same lookup.
+
+The secret is a **32-byte cryptographically-random hex string** (64 chars after encoding). Mint via `apikey.Generate()`. The plaintext only ever exists in the parent site's response to its own user; this binary stores only its **SHA-256 digest** in `api_keys.key_hash`.
+
+## Per-request flow
 
 ```
-POST /auth/signup
-  body: {email, password}
-       │
-       ▼
-Handlers.signup
-  - validate looksLikeEmail
-  - HashPassword (bcrypt cost 10)
-  - Store.CreateUser (returns ErrEmailTaken if duplicate)
-  - audit AuditSignupOK | AuditSignupFail
-  - metrics: flowgreeks_auth_signup_attempts_total{result=ok|fail}
-       │
-       ▼
-respondWithToken
-  - issue access JWT
-  - if RefreshStore != nil: generate secret + store SHA-256 + hand back to client
-       │
-       ▼
-200 {token, refresh_token, expires_in, user}
+Inbound request
+   │
+   ▼
+extractSecret(r)
+   │
+   ├─ no secret? ──► 401 ErrNoCredentials + audit AuditAuthMissing + metric "missing"
+   │
+   │ secret present
+   ▼
+Store.LookupByHash(SHA-256(secret))
+   │
+   ├─ ErrUnknownKey ──► 401 ErrUnknownKey + audit AuditAuthUnknown + metric "unknown"
+   ├─ other error  ──► 500 ErrLookupFailed + audit AuditAuthLookupFailed + metric "lookup_error"
+   │
+   │ row found
+   ▼
+APIKey.IsActive(now) ?
+   │
+   ├─ revoked_at != nil ──► 401 ErrRevokedKey + audit AuditAuthRevoked + metric "revoked"
+   ├─ now >= expires_at ──► 401 ErrExpiredKey + audit AuditAuthExpired + metric "expired"
+   │
+   │ active
+   ▼
+shouldTouch(last_used_at, now) ?
+   │
+   │ last_used_at is null OR now-last_used_at > 1m
+   ▼
+go Store.TouchLastUsed(id)        ← async, never blocks the hot path
+   │
+   ▼
+withAPIKey(ctx, key)              ← installs APIKey on request context
+   │
+   ▼
+audit AuditAuthOK + metric "ok"
+   │
+   ▼
+next.ServeHTTP(w, r)              ← downstream sees apikey.FromContext(ctx)
 ```
 
-Citation: [`handlers.go:78`](../../internal/auth/handlers.go#L78).
+The `LookupTimeout = 2 * time.Second` constant ([`types.go`](../../internal/apikey/types.go)) caps the DB call. A degraded Postgres can't tail-latency every request — it bumps `apikey.auth.lookup_failed` and 500s.
 
-## Login flow with lockout gate
+The `touchInterval = 1 * time.Minute` coalesces `UPDATE last_used_at = NOW()` writes ([`store.go`](../../internal/apikey/store.go)). A hot client doing 100 req/s only writes once per minute, not 100 times.
 
-```
-POST /auth/login
-  body: {email, password}
-       │
-       ▼
-Handlers.login
-  - GetUserByEmail
-       │
-       ├─ user not found? ──► AuditLoginFail + metric "fail" + 401
-       │
-       │ user found
-       ▼
-  - u.IsLocked(now)?
-       │
-       ├─ locked ──► Retry-After header
-       │            AuditLoginLockedOut + metric "locked" + 429
-       │
-       │ not locked
-       ▼
-  - VerifyPassword(hash, plain)
-       │
-       ├─ mismatch ──► RecordLoginFailure (UPDATE failed_login_count + 1)
-       │              if count >= LockoutThreshold (10):
-       │                   set locked_until = now + 15min
-       │                   AuditLoginLockedTrip
-       │                   metric account_lockouts++
-       │              else AuditLoginFail
-       │              metric "fail" + 401
-       │
-       │ password ok
-       ▼
-  - RecordLoginSuccess  (UPDATE failed_login_count=0, locked_until=NULL)
-  - TouchLastLogin
-  - AuditLoginOK + metric "ok"
-       │
-       ▼
-respondWithToken (same as signup) → 200
-```
-
-Constants ([`types.go`](../../internal/auth/types.go)):
+## Rate limit
 
 ```
-LockoutThreshold  = 10
-LockoutDuration   = 15 * time.Minute
+APIKey.RateLimitRPS, APIKey.RateBurst   ← stored on the row by flowjob.id
+                  │
+                  ▼
+       per-request middleware bucket lookup:
+         key       = "k:" + APIKey.ID  (resolved via apikey.FromContext)
+                   = "ip:" + remoteIP   (anonymous fallback)
+         rate      = APIKey.RateLimitRPS, default 1.0
+         burst     = APIKey.RateBurst, default 30
+                   │
+                   ▼
+       token bucket with current (rate, burst):
+         tokens += elapsed × rate     (capped at burst)
+         if tokens >= 1: tokens--, allow
+         else: 429 + Retry-After
 ```
 
-Implementation: [`handlers.go:119`](../../internal/auth/handlers.go#L119). The `RecordLoginFailure` UPDATE is atomic ([`store.go`](../../internal/auth/store.go)) — concurrent failures from credential stuffing can't undercount.
+A few things worth calling out:
 
-The lockout gate fires **before** `VerifyPassword`, so:
-- a locked account doesn't waste DB load on bcrypt comparison
-- the attacker doesn't get a timing oracle that distinguishes "locked" from "wrong password"
-- a guess-after-lockout (the exact case we're protecting against) gets rejected even if the password is now correct
+- **Tier change is hot-swappable.** Each call passes (rate, burst) into `Allow`, so when flowjob.id upgrades a key from recon-tier to quant-tier, the next request picks up the new budget without process restart.
+- **Anonymous keying** uses the IP, so unauth traffic isn't unbounded. Useful when `APIKEY_ENABLED=false` for local dev.
+- **Janitor** evicts buckets unseen for 1 hour ([`ratelimit.go`](../../internal/apikey/ratelimit.go)) so memory stays bounded under churn.
 
-## Refresh rotation + reuse detection
-
-```
-POST /auth/refresh
-  body: {refresh_token: "<hex secret>"}
-       │
-       ▼
-Handlers.refresh
-  - hashRefreshSecret (SHA-256 of secret)
-  - RefreshStore.ConsumeForRotation(hash, now)
-
-      ┌──────────────────────────────────────────────┐
-      │  UPDATE refresh_tokens                       │
-      │     SET revoked_at = $now                    │
-      │   WHERE token_hash = $hash                   │
-      │     AND revoked_at IS NULL                   │
-      │     AND expires_at > $now                    │
-      │   RETURNING id, user_id, family_id, ...      │
-      └──────────────────────────────────────────────┘
-
-  Three outcomes:
-       │
-       ├─ row updated (won the CAS) ─────► happy path
-       │
-       ├─ no row matched + nothing in Lookup ──► ErrRefreshTokenNotFound
-       │                                          metric "fail" + 401
-       │
-       └─ no row matched + Lookup returns row ─► ErrRefreshTokenInactive
-                                                  ┌────────────────────────┐
-                                                  │ REUSE DETECTED         │
-                                                  │ - RevokeFamily(family) │
-                                                  │ - audit reuse_detected │
-                                                  │   (WARN level)         │
-                                                  │ - metric reuse_detected│
-                                                  │ - 401                  │
-                                                  └────────────────────────┘
-                                                  legitimate user is now
-                                                  force-logged-out
-
-  on happy path:
-  - GetUserByID(rec.UserID)
-  - audit AuditRefreshOK + metric "ok"
-       │
-       ▼
-respondWithToken(u, familyID = rec.FamilyID)
-  - new access JWT
-  - new refresh secret
-  - RefreshStore.Create with familyID copied from parent
-       │
-       ▼
-200 {token, refresh_token, expires_in, user}
-```
-
-`ConsumeForRotation` is the **single point of atomicity**. Two concurrent calls with the same refresh secret can both pass an earlier `Lookup`, but only one wins the CAS — the loser sees `ErrRefreshTokenInactive` with `rec.FamilyID` populated, which the handler uses to revoke the family. Citation: [`refresh.go:154`](../../internal/auth/refresh.go#L154).
-
-## Family lifecycle (refresh tokens)
+## Schema (migration 0008)
 
 ```
-                  login
-                    │
-                    ▼
-            ┌───────────────┐
-            │ token A       │
-            │ family_id = A │   (first row → set family_id = id)
-            └───────┬───────┘
-                    │ rotation
-                    ▼
-            ┌───────────────┐
-            │ token A revoked
-            │ token B issued│
-            │ family_id = A │
-            └───────┬───────┘
-                    │ rotation
-                    ▼
-            ┌───────────────┐
-            │ token B revoked
-            │ token C issued│
-            │ family_id = A │
-            └───────┬───────┘
-                    │
-                    │ ATTACKER replays token B
-                    ▼
-            ┌───────────────────────────────────┐
-            │ ConsumeForRotation(B) → Inactive  │
-            │   (B is revoked)                  │
-            │ rec.FamilyID = A                  │
-            │ RevokeFamily(A) →                 │
-            │   marks A, B, C as revoked        │
-            └───────────────────────────────────┘
-                    │
-                    ▼
-       legitimate client tries to use C → 401
-       attacker also rejected
-       audit reuse_detected fires PagerDuty via
-       AuthRefreshReuseDetected Prometheus alert
-       user must re-login
+api_keys
+─────────────────────────────────────
+  id              BIGSERIAL PK
+  name            TEXT
+  key_hash        BYTEA UNIQUE              -- SHA-256(secret)
+  parent_user_id  TEXT NULL                  -- opaque flowjob.id user id
+  rate_limit_rps  REAL NOT NULL DEFAULT 1.0
+  rate_burst      INTEGER NOT NULL DEFAULT 30
+  revoked_at      TIMESTAMPTZ NULL
+  created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  last_used_at    TIMESTAMPTZ NULL
+  expires_at      TIMESTAMPTZ NULL           -- null = never expires
+
+partial index on (key_hash) WHERE revoked_at IS NULL  -- hot lookup path
+partial index on (parent_user_id) WHERE revoked_at IS NULL
 ```
 
-## Logout
+`parent_user_id` is text + opaque because we don't own the table on flowjob.id and don't want a foreign-key dependency between systems. Use it for audit correlation and rate-limit-tier provisioning.
+
+The hot-path index is **partial on `revoked_at IS NULL`** — revoked rows stay around for audit but don't bloat the lookup index. Re-using a hash for a fresh key would be a bug; the database enforces uniqueness across the whole table.
+
+## How the parent site provisions a key
+
+Out of band from this binary — the parent site does:
+
+1. `secret, hash, _ := apikey.Generate()` (or equivalent in their language)
+2. `INSERT INTO api_keys (name, key_hash, parent_user_id, rate_limit_rps, rate_burst, expires_at) VALUES (...)`
+3. Return `secret` (one-shot) to the user
+4. Discard `secret` server-side
+
+The `apikey.Generate` + `apikey.HashSecret` helpers are stable so the parent site can implement the same routine if it's also Go, or replicate "32 bytes of crypto/rand → hex → SHA-256" in any language.
+
+## Revocation
 
 ```
-POST /auth/logout
-  body: {refresh_token} | empty
-       │
-       ▼
-Handlers.logout
-  - empty body? → 204 (idempotent)
-  - Lookup hash → if found, Revoke that single row
-  - audit AuditLogout + metric logouts_total
-       │
-       ▼
-204 No Content
+flowjob.id   ──►  UPDATE api_keys SET revoked_at = NOW() WHERE id = $1
 ```
 
-Logout is **single-token revoke**, not family-revoke. The intent is "this device's session, not all my devices." For the all-devices kill switch, a future `/auth/logout-all` would call `RevokeAllForUser` (not yet wired — see TODO in [`handlers.go:307`](../../internal/auth/handlers.go#L307)).
+Next request with that secret hits `LookupByHash` → returns the revoked row → `IsActive` returns false → 401 `ErrRevokedKey`.
 
-## Middleware + tier gate
+There's no cache between this binary and Postgres on the auth path, so revocation propagates within `LookupTimeout` (2s upper bound, usually <50ms).
 
-```
-                                         /auth/me
-                                         /api/simulate
-                                         /api/alerts/*
-                                         /api/backtest/run
-                                              │
-                                              ▼
-                          ┌─────────────────────────────────────┐
-                          │ chi middleware stack:               │
-                          │   RequestID                         │
-                          │   RealIP                            │
-                          │   Recoverer                         │
-                          │   traceMiddleware                   │
-                          │   requestLogger                     │
-                          │   SecurityHeaders                   │
-                          │   corsMiddleware                    │
-                          │   BodyLimit (1 MiB)                 │
-                          │   MetricsMiddleware                 │
-                          └─────────────────────────────────────┘
-                                              │
-                                              ▼
-                          ┌─────────────────────────────────────┐
-                          │ protected sub-router:               │
-                          │   if AUTH_ENABLED:                  │
-                          │     auth.Middleware(issuer)         │
-                          │       - parse Bearer                │
-                          │       - issuer.Verify (HS256 only)  │
-                          │       - put Claims in context       │
-                          │   apiLimiter.MiddlewareKeyed        │
-                          │     keyFn = UserKeyOrIP             │
-                          │       - "u:<uid>" if Claims         │
-                          │       - "ip:<remote>" else          │
-                          │     60 req/min, burst 30            │
-                          └─────────────────────────────────────┘
-                                              │
-                                              ▼
-                                          handler
-```
+## Audit + metrics
 
-Wiring at [`cmd/api/main.go`](../../cmd/api/main.go) around lines 140-160.
-
-`Issuer.Verify` ([`jwt.go`](../../internal/auth/jwt.go)) pins `jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()})` and `jwt.WithIssuer("flowgreeks")` — alg-confusion downgrade is closed; tokens minted by another service sharing the secret can't authenticate here.
-
-## Audit + metrics dual telemetry
-
-Every event is emitted twice:
-
-| Event | Audit kind (slog) | Prometheus counter | Level |
+| Event | Audit kind (slog) | Counter | Level |
 |---|---|---|---|
-| Login OK | `auth.login.ok` | `flowgreeks_auth_login_attempts_total{result=ok}` | INFO |
-| Login fail | `auth.login.fail` | `…{result=fail}` | INFO |
-| Login locked-out (already) | `auth.login.locked_out` | `…{result=locked}` | **WARN** |
-| Login lock trip | `auth.login.locked_trip` | `flowgreeks_auth_account_lockouts_total` | **WARN** |
-| Signup OK | `auth.signup.ok` | `flowgreeks_auth_signup_attempts_total{result=ok}` | INFO |
-| Signup fail | `auth.signup.fail` | `…{result=fail}` | INFO |
-| Refresh OK | `auth.refresh.ok` | `flowgreeks_auth_refresh_attempts_total{result=ok}` | INFO |
-| Refresh fail | `auth.refresh.fail` | `…{result=fail}` | INFO |
-| Refresh reuse detected | `auth.refresh.reuse_detected` | `…{result=reuse_detected}` | **WARN** |
-| Logout | `auth.logout` | `flowgreeks_auth_logouts_total` | INFO |
+| Auth OK | `apikey.auth.ok` | `flowgreeks_apikey_auth_attempts_total{result=ok}` | INFO |
+| Missing creds | `apikey.auth.missing` | `…{result=missing}` | **WARN** |
+| Unknown key | `apikey.auth.unknown` | `…{result=unknown}` | **WARN** |
+| Revoked key | `apikey.auth.revoked` | `…{result=revoked}` | **WARN** |
+| Expired key | `apikey.auth.expired` | `…{result=expired}` | **WARN** |
+| Lookup failed | `apikey.auth.lookup_failed` | `…{result=lookup_error}` | **WARN** |
+| Rate limited | `apikey.auth.rate_limited` | `flowgreeks_apikey_rate_limited_total` | **WARN** |
 
-Pair with the Prometheus rules ([`deploy/prometheus/flowgreeks.rules.yml`](../../deploy/prometheus/flowgreeks.rules.yml)):
+Pair with the Prometheus alert rules ([`deploy/prometheus/flowgreeks.rules.yml`](../../deploy/prometheus/flowgreeks.rules.yml) `flowgreeks-apikey` group):
 
-- `AuthLoginFailureBurst` — > 5/s for 2m — distributed brute force
-- `AuthLockoutTripBurst` — > 0.5 lockouts/s for 5m — credential-stuffing run
-- `AuthRefreshReuseDetected` — page on any reuse_detected event — leaked token
-
-## Schema (migrations 0003, 0005, 0006, 0007)
-
-```
-users
-─────────────────────────────────────
-  id                 BIGSERIAL PK
-  email              CITEXT UNIQUE
-  password_hash      TEXT (bcrypt)
-  tier               SMALLINT (0=free, 1=recon, 2=edge, 3=quant)
-  created_at         TIMESTAMPTZ
-  updated_at         TIMESTAMPTZ
-  last_login_at      TIMESTAMPTZ NULL
-  failed_login_count INTEGER NOT NULL DEFAULT 0      -- mig 0007
-  locked_until       TIMESTAMPTZ NULL                 -- mig 0007
-
-refresh_tokens
-─────────────────────────────────────
-  id            BIGSERIAL PK
-  user_id       BIGINT FK users.id
-  family_id     BIGINT NOT NULL                       -- mig 0006
-  token_hash    BYTEA (SHA-256 of secret)
-  expires_at    TIMESTAMPTZ
-  revoked_at    TIMESTAMPTZ NULL
-  created_at    TIMESTAMPTZ
-  last_used_at  TIMESTAMPTZ NULL
-  index on (token_hash) UNIQUE
-  index on (family_id)
-```
-
-The plaintext refresh secret never lives at rest — only its SHA-256 digest. A snapshot of `refresh_tokens` is useless for forging sessions on its own.
+- `APIKeyAuthFailureBurst` — > 5 unknown/missing per second for 2m — coordinated probe
+- `APIKeyRevokedKeyAttempts` — > 3 revoked-key uses in 5m — leak suspected or stale client
+- `APIKeyRateLimitedBurst` — sustained per-key throttling — misbehaving client or under-budgeted tier
 
 ## Test coverage map
 
 | Test | Covers |
 |---|---|
-| `TestSignupAndLoginFlow` | signup, duplicate, login, wrong-pwd, /auth/me |
-| `TestRefresh_RotatesToken` | happy path |
-| `TestRefresh_OldTokenRevokedAfterRotation` | rotated token can't be used twice |
-| `TestRefresh_ReuseDetectionRevokesFamily` | replay → family kill |
-| `TestRefresh_DistinctLoginsHaveDistinctFamilies` | family isolation |
-| `TestRefresh_ExpiredTokenRejects` | expiry path |
-| `TestLogin_AccountLockoutAfterRepeatedFails` | 10-fail trip + 429 + correct-password-still-locked |
-| `TestLogin_SuccessClearsFailureCounter` | good login resets counter |
-| `TestRateLimiter_KeyedMiddleware_PerUser` | per-user isolation |
-| `TestRateLimiter_KeyedMiddleware_AnonymousFallthrough` | IP fallback |
+| `TestMiddleware_AcceptsBearer` | Bearer header path |
+| `TestMiddleware_AcceptsXAPIKey` | X-API-Key header path |
+| `TestMiddleware_RejectsMissing` | no creds → 401 |
+| `TestMiddleware_RejectsUnknown` | unknown hash → 401 |
+| `TestMiddleware_RejectsRevoked` | revoked_at set → 401 + ErrRevokedKey body |
+| `TestMiddleware_RejectsExpired` | now ≥ expires_at → 401 |
+| `TestExtractSecret_BearerWinsOverXAPIKey` | precedence rule |
+| `TestExtractSecret_TolerantOfBearerCase` | "bearer "/"Bearer " both accepted |
+| `TestGenerate_DistinctSecrets` | 64-char hex, no collisions |
+| `TestHashSecret_Deterministic` | same input → same hash |
+| `TestRateLimiter_AllowsBurstThenBlocks` | burst path |
+| `TestRateLimiter_PerKeyIsolation` | one key blowing budget doesn't starve another |
+| `TestRateLimiter_Refills` | refill math |
+| `TestRateLimiter_TierChangePicksUpNewBudget` | hot tier upgrade |
+| `TestRateLimiterMiddleware_429WithRetryAfter` | 429 + header |
+| `TestRateLimiterMiddleware_AnonymousFallsBackToIP` | per-IP fallback |
 
-All in `internal/auth/auth_test.go`, `refresh_test.go`, `ratelimit_test.go`.
+All in `internal/apikey/*_test.go`.
+
+## What this section does **not** cover
+
+- WS broker fanout mechanics → see [`01-data-pipeline.md`](01-data-pipeline.md) §8.
+- Predicate semantics for backtest reuse → see [`05-time-machine.md`](05-time-machine.md).
+- The `auth.AuditSink` from prior versions — that surface was removed in the auth pivot. The new sink is `apikey.AuditSink`, same shape but key-scoped instead of user-scoped.
