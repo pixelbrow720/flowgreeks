@@ -1,6 +1,6 @@
 # 06 — Alerts engine
 
-> Validated against commit `7e4cee3`.
+> Validated against commit `fb3ab84`.
 > Source:
 > - [`internal/alerts/`](../../internal/alerts/) — engine.go, delivery.go, types.go, metrics.go
 > - [`internal/api/alerts.go`](../../internal/api/alerts.go) — REST handlers + NATS subscriber

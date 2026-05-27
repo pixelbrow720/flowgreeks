@@ -1,6 +1,6 @@
 # 04 — Dealer model
 
-> Validated against commit `7e4cee3`.
+> Validated against commit `fb3ab84`.
 > Source: [`internal/dealer/`](../../internal/dealer/) — gex.go, dpi.go, charm_clock.go, flow_pulse.go, pin.go, simulator.go, position.go, classifier.go, basis.go.
 >
 > Math reference: [`docs/COMPUTE_MODEL.md`](../COMPUTE_MODEL.md) §4–§8.

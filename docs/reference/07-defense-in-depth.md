@@ -1,6 +1,6 @@
 # 07 — Defense in depth
 
-> Validated against commit `7e4cee3`.
+> Validated against commit `fb3ab84`.
 
 Seven layers, none sufficient on its own. The ranking is hostile-traffic order: the further left a request gets, the more layers it has bypassed.
 

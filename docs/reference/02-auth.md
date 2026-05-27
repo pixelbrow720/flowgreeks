@@ -1,6 +1,6 @@
 # 02 — Auth
 
-> Validated against commit `7e4cee3`.
+> Validated against commit `fb3ab84`.
 >
 > Source files referenced throughout:
 > - [`internal/auth/handlers.go`](../../internal/auth/handlers.go) — HTTP handlers

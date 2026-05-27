@@ -1,6 +1,6 @@
 # 08 — Deployment + ops
 
-> Validated against commit `7e4cee3`.
+> Validated against commit `fb3ab84`.
 > Source: [`deploy/`](../../deploy/), [`scripts/`](../../scripts/), `cmd/api/main.go` (graceful shutdown), `.github/workflows/`.
 
 ## Compose topology

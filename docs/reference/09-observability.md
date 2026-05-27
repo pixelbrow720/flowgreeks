@@ -1,6 +1,6 @@
 # 09 — Observability
 
-> Validated against commit `7e4cee3`.
+> Validated against commit `fb3ab84`.
 > Source:
 > - [`internal/trace/`](../../internal/trace/) — request-scoped trace ids
 > - `internal/{api,auth,alerts,replay,store}/metrics.go` + `cmd/{api,ingest,compute}/metrics.go` — Prometheus counters/gauges/histograms

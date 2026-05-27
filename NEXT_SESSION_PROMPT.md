@@ -10,14 +10,15 @@ Sebelum apapun, baca berurutan:
 
 1. `CLAUDE.md` — project north star
 2. `HANDOFF.md` — last-session summary, blockers, next-step menu
-3. `docs/PROGRESS.md` — phase + commit log
+3. `docs/reference/README.md` — index ke 11 file deep documentation per subsystem
+4. `docs/PROGRESS.md` — phase + commit log
 
 Lalu jalankan `git log --oneline -10` buat lihat state terakhir.
 
 **Konteks singkat:**
 
-- Backend FlowGreeks (Go + TimescaleDB + NATS) udah production-ready dan production-proven
-- Last session (2026-05-27) selesain hardening pass: refresh-token reuse detection, audit log, per-user rate limit, deep-OTM IV solver widen, synthetic recenter, CI security job, store coverage
+- Backend FlowGreeks (Go + TimescaleDB + NATS) udah production-ready, defense-in-depth 7 lapis penuh
+- Sesi sebelumnya nutup semua deep-review deferred items + hardening pass + final hardening pass + bikin folder `docs/reference/` (11 file, ~2.7k baris, semua diagram cited file:line)
 - Hard-blocked di OPRA unlock buat live verification (Databento auto-locked vendor-side; recovery manual)
 - Frontend mockup2/ adalah track yang paling produktif sambil nunggu
 

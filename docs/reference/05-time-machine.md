@@ -1,6 +1,6 @@
 # 05 — Time machine
 
-> Validated against commit `7e4cee3`.
+> Validated against commit `fb3ab84`.
 > Source:
 > - [`internal/replay/`](../../internal/replay/) — session.go, manager.go, runner.go, reader.go, ws.go
 > - [`internal/backtest/`](../../internal/backtest/) — engine.go, predicates.go

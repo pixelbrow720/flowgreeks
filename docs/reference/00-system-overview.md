@@ -1,6 +1,6 @@
 # 00 — System overview
 
-> **Validated against:** commit `7e4cee3` (2026-05-27).
+> **Validated against:** commit `fb3ab84` (2026-05-27).
 > Every diagram in this folder is sourced from the actual code. File:line citations point at the line that proves the claim.
 
 ## What FlowGreeks is

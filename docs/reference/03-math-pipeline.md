@@ -1,6 +1,6 @@
 # 03 — Math pipeline
 
-> Validated against commit `7e4cee3`.
+> Validated against commit `fb3ab84`.
 > Source: [`internal/greeks/`](../../internal/greeks/) — pricing.go, solver.go, normal.go, types.go, greeks.go.
 
 ## Scope
