@@ -57,7 +57,7 @@
 │   - REST: /snapshot, /history, /levels  │◀──────────────────┘
 │   - WebSocket: /ws/live                 │      (historical reads
 │   - Subscribes to NATS state.* fanout   │       go straight to TS)
-│   - Auth (JWT), rate limit              │
+│   - API-key auth, per-key rate limit    │
 └──────────────────┬──────────────────────┘
                    │
                    ▼

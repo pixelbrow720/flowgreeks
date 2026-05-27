@@ -3,6 +3,15 @@
 > Source-of-truth record of the production-readiness review pass. Captures
 > findings, file:line citations, severity, and the commit that resolved
 > each item so future sessions can verify (or reopen) any decision.
+>
+> **Note (post-2026-05-27 auth pivot):** Findings #1, #2, #5, H1, H2, H3,
+> B1, F5 below reference the old `internal/auth/` package — signup, login,
+> refresh tokens, account lockout, JWT verifier, tier gating. **That entire
+> surface was removed when FlowGreeks pivoted to API-key auth as a
+> flowjob.id add-on (commit `3e5b0ec`).** The fixes were real, the code
+> they fixed no longer exists. The current auth surface is `internal/apikey/`;
+> see [docs/reference/02-auth.md](reference/02-auth.md). This file is kept
+> as historical audit trail — don't read it as describing current code.
 
 ## How this was done
 

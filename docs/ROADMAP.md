@@ -146,14 +146,14 @@ Total to full V1:      ~22-28 weeks
 
 ---
 
-## M6 — Auth + billing + landing → SOFT LAUNCH (2 weeks)
+## M6 — Add-on integration → SOFT LAUNCH (2 weeks)
 
-**Goal:** Convert visitors to paying users.
+**Goal:** Wire FlowGreeks into flowjob.id as a paid add-on.
 
-- [ ] Clerk or Supabase Auth integrated (frontend + backend JWT verify)
-- [ ] Stripe Subscriptions: 3 tiers (Recon $49, Edge $129, Quant $299)
-- [ ] Tier-based access middleware on REST + WS
-- [ ] Landing page from mockup → live deployment
+- [ ] flowjob.id ↔ FlowGreeks API-key provisioning protocol (parent site mints + revokes via the `apikey.Generate` helper or equivalent)
+- [ ] Tier-based rate budgets (`api_keys.rate_limit_rps` + `rate_burst`) populated from flowjob.id subscription tier on activation
+- [ ] Landing page from mockup → live deployment (handled by flowjob.id main-site track)
+- [ ] Add-on activation flow on flowjob.id surfaces secret to user once (one-shot reveal)
 - [ ] Marketing copy + screenshots
 - [ ] Discord server for community
 - [ ] First 10 friendly beta users

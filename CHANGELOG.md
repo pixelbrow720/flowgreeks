@@ -4,6 +4,27 @@ All notable changes are recorded here in reverse chronological order. Format ins
 
 ## [Unreleased]
 
+### Auth pivot to API keys (3e5b0ec)
+
+FlowGreeks repositioned as an add-on inside flowjob.id. The parent site owns user accounts, billing, and add-on activation; this binary's responsibility shrank to authenticating inbound traffic against opaque API keys provisioned by the parent site.
+
+Removed (~1500 lines):
+- `internal/auth/` — signup/login/refresh/lockout/JWT/tier middleware
+- migrations 0003 (users), 0005 (refresh_tokens), 0006 (refresh_token_family), 0007 (account_lockout)
+- `scripts/jwt_secret/`
+- `AuthConfig`, `AUTH_ENABLED`, `JWT_SECRET` env vars
+
+Added:
+- `internal/apikey/` — types, store, memory, middleware, audit, ratelimit, metrics + tests. `apikey.Generate()` mints 32-byte hex secrets, `apikey.HashSecret()` SHA-256s them; only the digest persists. Middleware accepts `Authorization: Bearer <secret>` or `X-API-Key`. RateLimiter reads `rate_limit_rps` + `rate_burst` from each row so flowjob.id can hot-swap tier budgets.
+- migration 0008 — drops users + refresh_tokens, adds api_keys
+- `APIKeyConfig.Enabled` + `APIKEY_ENABLED` env var
+
+Defense-in-depth dropped from 7 layers to 5 — no more account lockout / refresh family revocation / per-user rate limit since there are no user accounts. Keeps API-key middleware → per-key rate limit → HTTP/WS read caps → security response headers → audit + metrics + alert rules.
+
+OpenAPI dropped `/auth/*`, added `apiKeyAuth` security scheme. Prometheus rules: `flowgreeks-apikey` group replaces `flowgreeks-auth`. SECURITY.md, docs/reference/02-auth.md, docs/reference/07-defense-in-depth.md rewritten. CLAUDE.md repositions the project as one of three products in flowjob.id.
+
+> **Note on the entries below:** the historical record of the **old** auth surface (signup/login/refresh/lockout/JWT) is preserved as-is. Those features shipped, then got removed in this pivot. Don't read the entries below as describing the current code — the auth pivot above is the source of truth.
+
 ### Pipeline foundation (M0–M9)
 
 - **M0 + M1** — Project foundation, Databento `dbn-go` adapter, OPRA + GLBX live tick ingest, NATS publisher (90-byte fixed-layout encoder, zero-alloc hot path), TimescaleDB archive writer (batched COPY FROM, drop-on-full backpressure)

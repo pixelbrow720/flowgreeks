@@ -89,10 +89,11 @@ go run ./scripts/synth_state     # in a third (publishes state.<sym>.gex)
 `APP_ENV=production` activates [the config guard](internal/config/config.go) which refuses to boot with weak defaults. Before deploying:
 
 - `POSTGRES_PASSWORD` ≠ the dev default
-- `JWT_SECRET` ≥ 32 chars, not the placeholder
 - `API_CORS_ORIGINS` set explicitly (empty = wildcard)
 - `LOG_LEVEL` not `debug`
-- `AUTH_ENABLED=true` (gates `/api/simulate`, `/api/alerts/*`, `/api/backtest/*`)
+- `APIKEY_ENABLED=true` (gates `/api/simulate`, `/api/alerts/*`, `/api/backtest/*`)
+
+API keys are minted by **flowjob.id** (the parent product surface) and presented to this binary as `Authorization: Bearer <secret>` or `X-API-Key: <secret>`. See [SECURITY.md](SECURITY.md) and [docs/reference/02-auth.md](docs/reference/02-auth.md).
 
 ## Repo layout
 
@@ -109,7 +110,7 @@ flowgreeks/
 │   ├── replay/           historical replay
 │   ├── alerts/           rule evaluator + delivery
 │   ├── backtest/         strategy validation
-│   ├── auth/             JWT + bcrypt + middleware + rate limit
+│   ├── apikey/           API-key auth (Bearer / X-API-Key)
 │   └── narrative/        rule-based event narrator
 ├── scripts/
 │   ├── migrations/       golang-migrate sql files
@@ -117,6 +118,7 @@ flowgreeks/
 │   ├── ws_stress/        load generator for /ws/live
 │   ├── backfill/         historical backfill (gated until unlock)
 │   └── smoke/            one-shot smoke test helpers
-├── deploy/               Dockerfile + docker-compose.yml
+├── deploy/               Dockerfile + docker-compose.yml + prometheus rules
 └── docs/                 architecture, models, roadmap, progress, openapi
+                          + reference/ (deep validated subsystem docs)
 ```
