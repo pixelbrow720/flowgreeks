@@ -135,19 +135,28 @@ func (h *AlertHandlers) upsert(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "id and symbol are required")
 		return
 	}
-	rule.UserID = owner
-	h.Engine.AddRule(rule)
+	if err := h.Engine.UpsertRuleForOwner(rule, owner); err != nil {
+		// ErrRuleNotOwned → 404 so the existence of another tenant's
+		// rule with this id isn't probeable.
+		writeJSONError(w, http.StatusNotFound, "rule not found")
+		return
+	}
 	h.audit(r, "alert.rule.upsert", "id="+rule.ID+" symbol="+rule.Symbol.String())
 	w.WriteHeader(http.StatusNoContent)
 }
 
 func (h *AlertHandlers) delete(w http.ResponseWriter, r *http.Request) {
+	owner := callerOwnerID(r)
+	if owner == "" {
+		writeJSONError(w, http.StatusUnauthorized, "missing API key")
+		return
+	}
 	id := chi.URLParam(r, "id")
 	if id == "" {
 		writeJSONError(w, http.StatusBadRequest, "missing id")
 		return
 	}
-	if !h.Engine.RemoveRule(id) {
+	if !h.Engine.RemoveRuleForOwner(id, owner) {
 		writeJSONError(w, http.StatusNotFound, "rule not found")
 		return
 	}
@@ -179,15 +188,25 @@ func (h *AlertHandlers) audit(r *http.Request, kind string, detail string) {
 	})
 }
 
-// clientIP returns the best-effort client address.
+// clientIP returns the host portion of r.RemoteAddr. The router-level
+// TrustAwareRealIP middleware rewrites RemoteAddr from X-Forwarded-For
+// only when the inbound peer is a trusted proxy, so this function does
+// not read XFF directly — preventing spoofing on direct-to-internet
+// deployments.
 func clientIP(r *http.Request) string {
-	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-		if i := strings.IndexByte(xff, ','); i > 0 {
-			return strings.TrimSpace(xff[:i])
-		}
-		return strings.TrimSpace(xff)
+	ra := r.RemoteAddr
+	if ra == "" {
+		return ""
 	}
-	return r.RemoteAddr
+	if ra[0] == '[' {
+		if end := strings.IndexByte(ra, ']'); end > 0 {
+			return ra[1:end]
+		}
+	}
+	if i := strings.LastIndexByte(ra, ':'); i > 0 {
+		return ra[:i]
+	}
+	return ra
 }
 
 // timeNow is the package-level clock; tests may override it.

@@ -104,7 +104,7 @@ func main() {
 
 	r := chi.NewRouter()
 	r.Use(middleware.RequestID)
-	r.Use(middleware.RealIP)
+	r.Use(api.TrustAwareRealIP(cfg.API.TrustedProxies))
 	r.Use(middleware.Recoverer)
 	r.Use(traceMiddleware)
 	r.Use(requestLogger(log))

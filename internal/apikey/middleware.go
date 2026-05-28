@@ -120,28 +120,26 @@ func extractSecret(r *http.Request) string {
 	return strings.TrimSpace(r.Header.Get("X-API-Key"))
 }
 
-// clientIP returns the best-effort client address. Honours
-// X-Forwarded-For first hop when present (LB / ingress puts the real
-// client there); falls back to RemoteAddr.
+// clientIP returns the host portion of r.RemoteAddr. Upstream the api
+// binary's TrustAwareRealIP middleware has already rewritten RemoteAddr
+// from X-Forwarded-For when (and only when) the inbound peer is in the
+// configured trusted-proxy CIDRs — this function never reads XFF on its
+// own, so a hostile client cannot spoof their IP for audit logs or
+// per-IP rate limiting by setting the header themselves.
 func clientIP(r *http.Request) string {
-	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-		if i := strings.IndexByte(xff, ','); i > 0 {
-			return strings.TrimSpace(xff[:i])
-		}
-		return strings.TrimSpace(xff)
+	ra := r.RemoteAddr
+	if ra == "" {
+		return ""
 	}
-	if ra := r.RemoteAddr; ra != "" {
-		if ra[0] == '[' {
-			if end := strings.IndexByte(ra, ']'); end > 0 {
-				return ra[1:end]
-			}
+	if ra[0] == '[' {
+		if end := strings.IndexByte(ra, ']'); end > 0 {
+			return ra[1:end]
 		}
-		if i := strings.LastIndexByte(ra, ':'); i > 0 {
-			return ra[:i]
-		}
-		return ra
 	}
-	return ""
+	if i := strings.LastIndexByte(ra, ':'); i > 0 {
+		return ra[:i]
+	}
+	return ra
 }
 
 func writeErr(w http.ResponseWriter, status int, msg string) {

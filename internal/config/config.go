@@ -95,8 +95,9 @@ type NATSConfig struct {
 }
 
 type APIConfig struct {
-	ListenAddr   string
-	CORSOrigins  []string
+	ListenAddr     string
+	CORSOrigins    []string
+	TrustedProxies []string // CIDR list; XFF only honoured when RemoteAddr matches one of these
 }
 
 type LogConfig struct {
@@ -127,8 +128,9 @@ func Load() (*Config, error) {
 			URL: getEnv("NATS_URL", "nats://localhost:4222"),
 		},
 		API: APIConfig{
-			ListenAddr:  getEnv("API_LISTEN_ADDR", ":8080"),
-			CORSOrigins: splitCSV(getEnv("API_CORS_ORIGINS", "http://localhost:3000")),
+			ListenAddr:     getEnv("API_LISTEN_ADDR", ":8080"),
+			CORSOrigins:    splitCSV(getEnv("API_CORS_ORIGINS", "http://localhost:3000")),
+			TrustedProxies: splitCSV(os.Getenv("API_TRUSTED_PROXIES")),
 		},
 		Log: LogConfig{
 			Level:  getEnv("LOG_LEVEL", "info"),

@@ -1,12 +1,18 @@
 package alerts
 
 import (
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
 	"sync"
 	"time"
 )
+
+// ErrRuleNotOwned is returned when a tenant tries to upsert / remove a
+// rule whose existing UserID differs from theirs. Callers translate this
+// to 404 (not 403) so existence isn't probeable.
+var ErrRuleNotOwned = errors.New("alerts: rule belongs to a different owner")
 
 // Engine holds the rule set, evaluates each Snapshot against it, and
 // dispatches Triggers to the registered sinks.
@@ -47,10 +53,58 @@ func (e *Engine) AddRule(r Rule) {
 }
 
 // RemoveRule deletes a rule. Returns false if it was not present.
+//
+// No ownership check — exposed for seeding (tests, e2e harness, admin
+// tooling). REST handlers must use RemoveRuleForOwner instead so one
+// tenant cannot delete another tenant's rule by id.
 func (e *Engine) RemoveRule(id string) bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if _, ok := e.rules[id]; !ok {
+		return false
+	}
+	delete(e.rules, id)
+	rulesGauge.Set(float64(len(e.rules)))
+	return true
+}
+
+// UpsertRuleForOwner installs or replaces a rule, but only if the
+// existing rule (when present) already belongs to ownerID. Returns
+// ErrRuleNotOwned otherwise so a tenant cannot hijack another tenant's
+// rule by POSTing the same id.
+//
+// The rule's UserID is force-set to ownerID before storage; callers do
+// not need to set it themselves.
+func (e *Engine) UpsertRuleForOwner(r Rule, ownerID string) error {
+	if ownerID == "" {
+		return ErrRuleNotOwned
+	}
+	if r.Cooldown <= 0 {
+		r.Cooldown = 60 * time.Second
+	}
+	r.UserID = ownerID
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if existing, ok := e.rules[r.ID]; ok && existing.UserID != ownerID {
+		return ErrRuleNotOwned
+	}
+	rr := r
+	e.rules[r.ID] = &rr
+	rulesGauge.Set(float64(len(e.rules)))
+	return nil
+}
+
+// RemoveRuleForOwner deletes a rule only when it belongs to ownerID.
+// Returns false if the rule does not exist OR it belongs to someone
+// else — handlers should map both to 404 so existence is not probeable.
+func (e *Engine) RemoveRuleForOwner(id, ownerID string) bool {
+	if ownerID == "" {
+		return false
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	r, ok := e.rules[id]
+	if !ok || r.UserID != ownerID {
 		return false
 	}
 	delete(e.rules, id)

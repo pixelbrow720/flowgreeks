@@ -158,6 +158,79 @@ func TestEngine_AddRemoveListRules(t *testing.T) {
 	}
 }
 
+func TestEngine_UpsertRuleForOwner_RejectsHijack(t *testing.T) {
+	e := NewEngine()
+	if err := e.UpsertRuleForOwner(Rule{ID: "r1", Symbol: feed.SymbolSPX, Enabled: true}, "u1"); err != nil {
+		t.Fatalf("u1 initial upsert: %v", err)
+	}
+	// u2 attempts to overwrite u1's rule with the same id.
+	err := e.UpsertRuleForOwner(Rule{ID: "r1", Symbol: feed.SymbolSPX, Enabled: true}, "u2")
+	if err != ErrRuleNotOwned {
+		t.Fatalf("hijack attempt err = %v, want ErrRuleNotOwned", err)
+	}
+	got := e.ListRules("u1")
+	if len(got) != 1 || got[0].UserID != "u1" {
+		t.Errorf("u1's rule should still be owned by u1, got %+v", got)
+	}
+	if len(e.ListRules("u2")) != 0 {
+		t.Error("u2 should have no rules")
+	}
+}
+
+func TestEngine_UpsertRuleForOwner_OwnerCanReplaceOwn(t *testing.T) {
+	e := NewEngine()
+	if err := e.UpsertRuleForOwner(Rule{ID: "r1", Symbol: feed.SymbolSPX, Threshold: 50, Enabled: true}, "u1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.UpsertRuleForOwner(Rule{ID: "r1", Symbol: feed.SymbolSPX, Threshold: 80, Enabled: true}, "u1"); err != nil {
+		t.Fatalf("u1 replacing own rule: %v", err)
+	}
+	got := e.ListRules("u1")
+	if len(got) != 1 || got[0].Threshold != 80 {
+		t.Errorf("expected threshold updated to 80, got %+v", got)
+	}
+}
+
+func TestEngine_UpsertRuleForOwner_RejectsEmptyOwner(t *testing.T) {
+	e := NewEngine()
+	if err := e.UpsertRuleForOwner(Rule{ID: "r1", Enabled: true}, ""); err != ErrRuleNotOwned {
+		t.Errorf("empty owner err = %v, want ErrRuleNotOwned", err)
+	}
+}
+
+func TestEngine_RemoveRuleForOwner_OnlyOwnerCanDelete(t *testing.T) {
+	e := NewEngine()
+	if err := e.UpsertRuleForOwner(Rule{ID: "r1", Symbol: feed.SymbolSPX, Enabled: true}, "u1"); err != nil {
+		t.Fatal(err)
+	}
+	// u2 tries to delete u1's rule.
+	if e.RemoveRuleForOwner("r1", "u2") {
+		t.Error("u2 should not be able to delete u1's rule")
+	}
+	if got := e.ListRules("u1"); len(got) != 1 {
+		t.Errorf("rule survived hostile delete, got %d rules", len(got))
+	}
+	// u1 deletes own rule.
+	if !e.RemoveRuleForOwner("r1", "u1") {
+		t.Error("u1 should be able to delete own rule")
+	}
+	// Idempotent / non-existent.
+	if e.RemoveRuleForOwner("r1", "u1") {
+		t.Error("second delete should return false")
+	}
+	if e.RemoveRuleForOwner("nonexistent", "u1") {
+		t.Error("delete on missing id should return false")
+	}
+}
+
+func TestEngine_RemoveRuleForOwner_RejectsEmptyOwner(t *testing.T) {
+	e := NewEngine()
+	e.AddRule(Rule{ID: "r1", UserID: "u1", Enabled: true})
+	if e.RemoveRuleForOwner("r1", "") {
+		t.Error("empty owner should not delete anything")
+	}
+}
+
 func TestFanoutSink_FilterAndDrop(t *testing.T) {
 	f := NewFanoutSink()
 	chU1, _ := f.Subscribe(2, "u1")

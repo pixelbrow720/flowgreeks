@@ -50,16 +50,60 @@ type WebhookSink struct {
 //
 // Returns ErrWebhookBlockedTarget on failure. Caller decides whether
 // to surface that to the rule creator or fall back silently.
+//
+// The HTTP client uses a custom transport that re-runs the IP allow-list
+// check at dial time. Without this, a malicious DNS server could pass
+// validation (returning a public IP) and then flip to 169.254.169.254
+// for the actual connect — classic DNS rebinding TOCTOU. The dial-time
+// hook makes the round-trip end-to-end safe even against hostile DNS.
 func NewWebhookSink(rawURL string) (*WebhookSink, error) {
 	if err := validateWebhookURL(rawURL); err != nil {
 		return nil, err
 	}
+	transport := &http.Transport{
+		Proxy: http.ProxyFromEnvironment,
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			return safeDial(ctx, network, addr)
+		},
+		TLSHandshakeTimeout:   3 * time.Second,
+		ResponseHeaderTimeout: 5 * time.Second,
+		IdleConnTimeout:       30 * time.Second,
+		MaxIdleConns:          16,
+		ForceAttemptHTTP2:     true,
+	}
 	return &WebhookSink{
 		URL: rawURL,
 		Client: &http.Client{
-			Timeout: 5 * time.Second,
+			Timeout:   5 * time.Second,
+			Transport: transport,
 		},
 	}, nil
+}
+
+// safeDial resolves the target host and refuses the connection if any
+// resolved address belongs to the blocked set. Acts as the dial-time
+// half of the SSRF defense — pairs with validateWebhookURL's parse-time
+// half so even a TOCTOU-rebound DNS answer cannot reach loopback /
+// metadata / RFC 1918 hosts.
+func safeDial(ctx context.Context, network, addr string) (net.Conn, error) {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, fmt.Errorf("alerts: webhook split addr: %w", err)
+	}
+	ips, err := (&net.Resolver{}).LookupIPAddr(ctx, host)
+	if err != nil {
+		return nil, fmt.Errorf("alerts: webhook resolve %q: %w", host, err)
+	}
+	if len(ips) == 0 {
+		return nil, fmt.Errorf("alerts: webhook host %q resolved to no addresses", host)
+	}
+	for _, ip := range ips {
+		if isBlockedIP(ip.IP) {
+			return nil, fmt.Errorf("%w: %s -> %s (dial-time)", ErrWebhookBlockedTarget, host, ip.IP)
+		}
+	}
+	d := &net.Dialer{Timeout: 3 * time.Second, KeepAlive: 30 * time.Second}
+	return d.DialContext(ctx, network, net.JoinHostPort(ips[0].IP.String(), port))
 }
 
 // validateWebhookURL parses the URL, requires http(s), and checks every
@@ -91,9 +135,10 @@ func validateWebhookURL(rawURL string) error {
 }
 
 // isBlockedIP reports whether the address belongs to a range we refuse
-// to deliver to. Note: this is a TOCTOU defense — a malicious DNS could
-// flip after validation. For a hardened build, also bind a custom
-// http.Transport.DialContext that re-checks at connect time.
+// to deliver to. Called both at sink construction (validateWebhookURL)
+// and at dial time (safeDial), so a DNS rebinding answer that flipped
+// after parse-time validation still gets caught before any bytes go
+// over the wire.
 func isBlockedIP(ip net.IP) bool {
 	if ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() ||
 		ip.IsInterfaceLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
