@@ -4,7 +4,7 @@ go 1.25.8
 
 require (
 	github.com/NimbleMarkets/dbn-go v0.9.1
-	github.com/coder/websocket v1.8.14
+	github.com/coder/websocket v1.8.15
 	github.com/go-chi/chi/v5 v5.3.0
 	github.com/jackc/pgx/v5 v5.9.2
 	github.com/nats-io/nats.go v1.52.0
